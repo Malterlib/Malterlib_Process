@@ -610,6 +610,108 @@ namespace NMib::NProcess
 #endif
 	}
 
+	namespace
+	{
+		/// Returns the length of a well-formed multibyte UTF-8 sequence at _pParse or zero otherwise.
+		/// The buffer must be NUL-terminated so a truncated sequence encounters a NUL in place of a continuation byte.
+		umint fg_WellFormedUTF8Length(uch8 const *_pParse)
+		{
+			uch8 Lead = _pParse[0];
+			uch8 SecondMin = 0x80;
+			uch8 SecondMax = 0xbf;
+			umint Length;
+			if (Lead >= 0xc2 && Lead <= 0xdf)
+				Length = 2;
+			else if (Lead >= 0xe0 && Lead <= 0xef)
+			{
+				Length = 3;
+				if (Lead == 0xe0)
+					SecondMin = 0xa0;
+				else if (Lead == 0xed)
+					SecondMax = 0x9f;
+			}
+			else if (Lead >= 0xf0 && Lead <= 0xf4)
+			{
+				Length = 4;
+				if (Lead == 0xf0)
+					SecondMin = 0x90;
+				else if (Lead == 0xf4)
+					SecondMax = 0x8f;
+			}
+			else
+				return 0;
+
+			if (_pParse[1] < SecondMin || _pParse[1] > SecondMax)
+				return 0;
+
+			for (umint iByte = 2; iByte < Length; ++iByte)
+			{
+				if ((_pParse[iByte] & 0xc0) != 0x80)
+					return 0;
+			}
+
+			return Length;
+		}
+	}
+
+	/// Formats the requested target and already encoded parameters for a single log line.
+	/// The platform's ordinary argument quoting helps readers distinguish spaces in the target from argument separators.
+	/// After quoting the target, escapes C0 and C1 controls, DEL, U+2028, U+2029 and malformed UTF-8 in the assembled command line as \xNN or \uNNNN.
+	/// Log escaping preserves backslashes, so escape sequences in the log can also be literal text from the command line.
+	NStr::CStr CProcessLaunchParams::fs_GetLogCommandLine(NStr::CStr const &_Target, NStr::CStr const &_Parameters)
+	{
+		NStr::CStr CommandLine = fs_GetParams({_Target});
+		// The launchers expose no arguments from a parameter string that starts with NUL. CStr treats that string as empty.
+		if (!_Parameters.f_IsEmpty())
+		{
+			CommandLine.f_AddChar(' ');
+			CommandLine += _Parameters;
+		}
+
+		// A NUL-terminated scan would hide the text after an embedded NUL.
+		NStr::CStr Escaped;
+		uch8 const *pEnd = (uch8 const *)CommandLine.f_GetStr() + CommandLine.f_GetLen();
+		for (uch8 const *pParse = (uch8 const *)CommandLine.f_GetStr(); pParse < pEnd;)
+		{
+			uch8 Char = *pParse;
+			if (Char >= 0x80)
+			{
+				umint Length = fg_WellFormedUTF8Length(pParse);
+				if (!Length)
+				{
+					Escaped += NStr::CStr::CFormat("\\x{nfh,sf0,sj2}") << Char;
+					++pParse;
+				}
+				else if (Char == 0xc2 && pParse[1] <= 0x9f)
+				{
+					Escaped += NStr::CStr::CFormat("\\u{nfh,sf0,sj4}") << pParse[1];
+					pParse += Length;
+				}
+				else if (Char == 0xe2 && pParse[1] == 0x80 && (pParse[2] == 0xa8 || pParse[2] == 0xa9))
+				{
+					Escaped += NStr::CStr::CFormat("\\u{nfh,sf0,sj4}") << (0x2000 | (pParse[2] & 0x3f));
+					pParse += Length;
+				}
+				else
+				{
+					for (umint iByte = 0; iByte < Length; ++iByte)
+						Escaped.f_AddChar(ch8(*pParse++));
+				}
+
+				continue;
+			}
+
+			if (Char < 0x20 || Char == 0x7f)
+				Escaped += NStr::CStr::CFormat("\\x{nfh,sf0,sj2}") << Char;
+			else
+				Escaped.f_AddChar(ch8(Char));
+
+			++pParse;
+		}
+
+		return Escaped;
+	}
+
 	auto CProcessLaunchParams::fs_LaunchDocument
 		(
 			NMib::NStr::CStr const &_Operation

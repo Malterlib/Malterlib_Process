@@ -698,16 +698,18 @@ namespace NMib::NProcess
 			;
 		}
 
-#if (DMibSysLogSeverities) != 0
-		if (pState->m_ToLog & ELogFlag_Info)
-		{
-			auto LogScope = pState->f_LogScope();
-			DMibLog(Info, "Launching");
-		}
-#endif
-
 		try
 		{
+#if (DMibSysLogSeverities) != 0
+			// An exception that reaches the actor while it formats or submits the launch log entry aborts the launch before the process starts.
+			if (pState->m_ToLog & ELogFlag_Info)
+			{
+				auto LogScope = pState->f_LogScope();
+				// The actor submits the formatted command line without redacting secrets. Pass secrets through the process environment or files.
+				DMibLog(Info, "Launching: {}", CProcessLaunchParams::fs_GetLogCommandLine(Params.m_Target, Params.m_Parameters));
+			}
+#endif
+
 			Internal.m_pProcessLaunch = fg_Construct(Params, Launch.m_DestructFlags);
 			co_return NConcurrency::g_ActorSubscription / [this]() -> NConcurrency::TCFuture<void>
 				{
