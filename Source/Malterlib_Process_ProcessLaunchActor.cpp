@@ -698,16 +698,17 @@ namespace NMib::NProcess
 			;
 		}
 
-#if (DMibSysLogSeverities) != 0
-		if (pState->m_ToLog & ELogFlag_Info)
-		{
-			auto LogScope = pState->f_LogScope();
-			DMibLog(Info, "Launching");
-		}
-#endif
-
 		try
 		{
+#if (DMibSysLogSeverities) != 0
+			if (pState->m_ToLog & ELogFlag_Info)
+			{
+				auto LogScope = pState->f_LogScope();
+				// The log includes the target and arguments without redaction. Keep secrets out of the command line.
+				DMibLog(Info, "Launching: {}", CProcessLaunchParams::fs_GetLogCommandLine(Params.m_Target, Params.m_Parameters));
+			}
+#endif
+
 			Internal.m_pProcessLaunch = fg_Construct(Params, Launch.m_DestructFlags);
 			co_return NConcurrency::g_ActorSubscription / [this]() -> NConcurrency::TCFuture<void>
 				{
