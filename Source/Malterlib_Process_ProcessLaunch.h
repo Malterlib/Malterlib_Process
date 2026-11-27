@@ -96,7 +96,7 @@ namespace NMib::NProcess
 	{
 		enum EProtocolVersion : uint32
 		{
-			EProtocolVersion_Current = 0x108
+			EProtocolVersion_Current = 0x109
 		};
 
 		CProcessLaunchParams();
@@ -199,6 +199,8 @@ namespace NMib::NProcess
 		uint32 m_bForceFork:1 = false;
 		// Together with m_RunAsUser on macOS this will launch through "launchctl asuser" to provide the correct bootstrap namespace for things like XPC
 		uint32 m_bLaunchInUserSession:1 = true;
+		// On Windows, omit the window when a console program gets its own console. For shell, elevated, de-elevated or other-user launches, only m_bShowLaunched = false hides it.
+		uint32 m_bConsoleWithoutWindow:1 = false;
 
 		fp32 m_CPUUsage = 0.0f; // Percentage of available processing power to use.
 

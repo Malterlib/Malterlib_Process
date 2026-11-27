@@ -3,14 +3,18 @@
 
 #include <Mib/Process/ProcessLaunch>
 #include <Mib/Test/Test>
+#include <Mib/Test/Exception>
 #include <Mib/File/File>
 #include <Mib/Encoding/Json>
 #include <Mib/Cryptography/RandomID>
 #include <Mib/Time/Stopwatch>
 #include <Mib/Process/ProcessLaunchActor>
 #include <Mib/Concurrency/AsyncDestroy>
+#include <Mib/Stream/Streams/Vector>
 
-#ifndef DPlatformFamily_Windows
+#ifdef DPlatformFamily_Windows
+#	include <Windows.h>
+#else
 #	include <sys/resource.h>
 #endif
 
@@ -49,8 +53,13 @@ namespace
 		void f_TestCloseTreeHoldingOutput(bool _bForceFork);
 #endif
 
+#ifdef DPlatformFamily_Windows
+		void f_TestConsoleWithoutWindow();
+#endif
+
 		void f_TestRunAs();
 		void f_TestPriority(bool _bForceFork);
+		void f_TestStreamVersions();
 
 #ifndef DPlatformFamily_Windows
 		void f_TestLimits(bool _bForceFork);
@@ -346,6 +355,245 @@ namespace
 	}
 #endif
 
+#ifdef DPlatformFamily_Windows
+	void CProcessLaunchFeatures_Tests::f_TestConsoleWithoutWindow()
+	{
+		DMibTestSuite("Console Without Window") -> NConcurrency::TCFuture<void>
+		{
+			if (fg_TestReportFlags() & ETestReportFlag_ProcessRecursive)
+			{
+				if (fg_GetSys()->f_GetEnvironmentVariable("MibTestConsoleRole") == "Wait")
+				{
+					DMibConOut("Waiting\n");
+					NSys::fg_Thread_Sleep(60.0f);
+				}
+				else
+					DMibConOut("{} {}\n", GetConsoleCP() != 0 ? "Console" : "NoConsole", GetConsoleWindow() ? "Window" : "NoWindow");
+
+				co_return {};
+			}
+
+			TCVector<CStr> RecursiveLaunchParams = {"--test", fg_TestGetCurrentPath(), "--process-recursive", "--logger", "Null"};
+			RecursiveLaunchParams.f_Insert(fs_GetTestGroups());
+
+			{
+				DMibTestPath("Console");
+				CProcessLaunchParams LaunchParams;
+				LaunchParams.m_bConsoleWithoutWindow = true;
+
+				CStr Console = CProcessLaunch::fs_LaunchTool(CFile::fs_GetProgramPath(), RecursiveLaunchParams, LaunchParams).f_Trim();
+				DMibExpect(Console, ==, "Console NoWindow");
+			}
+
+			{
+				// Stopping a launch with no process must avoid sending a console control event to process group 0, which reaches every process on the console, including this test.
+				DMibTestPath("Stop Failed Launch");
+
+				auto fCheckStop = [&](CStr const &_Case, bool _bConsoleWithoutWindow)
+					{
+						DMibTestPath(_Case);
+
+						NThread::CEvent FailedEvent;
+						CProcessLaunchParams LaunchParams;
+						LaunchParams.m_Target = CFile::fs_GetProgramDirectory() / "DoesNotExist.exe";
+						LaunchParams.m_bCreateNewProcessGroup = true;
+						LaunchParams.m_bConsoleWithoutWindow = _bConsoleWithoutWindow;
+						LaunchParams.m_fOnStateChange = [&](CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)
+							{
+								if (_State.f_GetTypeID() == EProcessLaunchState_LaunchFailed)
+									FailedEvent.f_SetSignaled();
+							}
+						;
+
+						CProcessLaunch Launch(LaunchParams, EProcessLaunchCloseFlag_BlockOnExit);
+						DMibAssertFalse(FailedEvent.f_WaitTimeout(30.0));
+						DMibExpectExceptionType(Launch.f_StopProcessGroup(), NException::CException);
+					}
+				;
+
+				fCheckStop("Shared Console", false);
+				fCheckStop("Own Console", true);
+			}
+
+			{
+				// Stopping a child with its own console requires sending the control event from that console.
+				DMibTestPath("Stop");
+
+				NConcurrency::TCActor<CProcessLaunchActor> LaunchActor = fg_Construct();
+				auto DestroyLaunchActor = co_await NConcurrency::fg_AsyncDestroy(LaunchActor);
+
+				CProcessLaunchActor::CLaunch Launch(CProcessLaunchParams::fs_LaunchExecutable(CFile::fs_GetProgramPath(), RecursiveLaunchParams, CFile::fs_GetCurrentDirectory(), nullptr));
+				Launch.m_Params.m_bCreateNewProcessGroup = true;
+				Launch.m_Params.m_bConsoleWithoutWindow = true;
+				Launch.m_Params.m_Environment["MibTestConsoleRole"] = "Wait";
+				Launch.m_DestructFlags |= EProcessLaunchCloseFlag_TerminateProcessTree;
+
+				NConcurrency::TCPromiseFuturePair<void> WaitingPromise;
+				Launch.m_Params.m_fOnOutput = [WaitingPromise = fg_Move(WaitingPromise.m_Promise)](EProcessLaunchOutputType _OutputType, CStr const &_Output)
+					{
+						if (_OutputType == EProcessLaunchOutputType_StdOut && _Output.f_Find("Waiting") >= 0 && !WaitingPromise.f_IsSet())
+							WaitingPromise.f_SetResult();
+					}
+				;
+
+				NConcurrency::TCPromiseFuturePair<uint32> ExitedPromise;
+				Launch.m_Params.m_fOnStateChange = [ExitedPromise = fg_Move(ExitedPromise.m_Promise)](CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)
+					{
+						if (_State.f_GetTypeID() == EProcessLaunchState_Exited)
+							ExitedPromise.f_SetResult(_State.f_Get<EProcessLaunchState_Exited>());
+					}
+				;
+
+				auto LaunchSubscription = co_await LaunchActor(&CProcessLaunchActor::f_Launch, fg_Move(Launch), NConcurrency::fg_CurrentActor());
+
+				co_await fg_Move(WaitingPromise.m_Future).f_Timeout(30.0, "Timed out waiting for the child to start waiting");
+
+				CStopwatch Stopwatch(true);
+				co_await LaunchActor(&CProcessLaunchActor::f_StopProcessGroup).f_Timeout(30.0, "Timed out stopping the child");
+				co_await fg_Move(ExitedPromise.m_Future).f_Timeout(30.0, "Timed out waiting for the child to exit");
+				DMibExpect(Stopwatch.f_GetTime(), <, 30.0);
+			}
+
+			co_return {};
+		};
+	}
+#endif
+
+	void CProcessLaunchFeatures_Tests::f_TestStreamVersions()
+	{
+		DMibTestSuite("Stream Versions")
+		{
+			// Encode the older peers' wire formats independently of the current writer.
+			auto fFeedVersion = [](NStream::TCBinaryStreamMemory<> &_Stream, uint32 _Version, CProcessLaunchParams const &_Params)
+				{
+					_Stream << _Version;
+					_Stream << _Params.m_Operation;
+					_Stream << _Params.m_Target;
+					_Stream << _Params.m_Parameters;
+					_Stream << _Params.m_WorkingDirectory;
+					_Stream << _Params.m_ProcessGroup;
+					_Stream << _Params.m_IconPath;
+					_Stream << _Params.m_Prompt;
+
+					_Stream << _Params.m_SandboxRoots;
+					_Stream << _Params.m_Environment;
+					if (_Version >= 0x105)
+						_Stream << _Params.m_Limits;
+
+					_Stream << _Params.m_LaunchType;
+					_Stream << _Params.m_LaunchPriority;
+
+					TCVector<uint8> Flags =
+						{
+							uint8(_Params.m_bMergeEnvironment)
+							, uint8(_Params.m_bEnableStdRedirection)
+							, uint8(_Params.m_bThreaded)
+							, uint8(_Params.m_bSeparateStdErr)
+							, uint8(_Params.m_bSandboxed)
+							, uint8(_Params.m_bCopyRootToSandbox)
+							, uint8(_Params.m_bShowLaunched)
+							, uint8(_Params.m_bAllowLaunchedInForeground)
+							, uint8(_Params.m_bAllowExecutableLocate)
+							, uint8(_Params.m_bDisplayBusyCursor)
+							, uint8(_Params.m_bStdOutPID)
+						}
+					;
+
+					if (_Version >= 0x102)
+					{
+						Flags.f_Insert(uint8(_Params.m_bMakeEffectiveUserReal));
+						Flags.f_Insert(uint8(_Params.m_bMakeEffectiveGroupReal));
+					}
+					if (_Version >= 0x104)
+						Flags.f_Insert(uint8(_Params.m_bCreateNewProcessGroup));
+					if (_Version >= 0x107)
+						Flags.f_Insert(uint8(_Params.m_bForceFork));
+					if (_Version >= 0x108)
+						Flags.f_Insert(uint8(_Params.m_bLaunchInUserSession));
+					if (_Version >= 0x109)
+						Flags.f_Insert(uint8(_Params.m_bConsoleWithoutWindow));
+
+					for (uint8 Flag : Flags)
+						_Stream << Flag;
+
+					_Stream << _Params.m_CPUUsage;
+					_Stream << _Params.m_Elevation;
+
+					if (_Version >= 0x103)
+					{
+						_Stream << _Params.m_RunAsUser;
+						if (_Version >= 0x106)
+							_Stream << _Params.m_RunAsUserPassword;
+						_Stream << _Params.m_RunAsGroup;
+					}
+				}
+			;
+
+			// Use non-default sent values for fields that older versions can omit, and seed the receiver so retained values fail the checks.
+			CProcessLaunchParams Sent;
+			Sent.m_Target = "Target";
+			Sent.m_Limits[EProcessLimit_FileSize].m_Value = 1;
+			Sent.m_bMakeEffectiveUserReal = true;
+			Sent.m_bMakeEffectiveGroupReal = true;
+			Sent.m_bCreateNewProcessGroup = true;
+			Sent.m_bForceFork = true;
+			Sent.m_bLaunchInUserSession = false;
+			Sent.m_bConsoleWithoutWindow = true;
+			Sent.m_RunAsUser = "SentUser";
+			Sent.m_RunAsUserPassword = "SentPassword";
+			Sent.m_RunAsGroup = "SentGroup";
+
+			CProcessLaunchParams const Defaults;
+
+			for (uint32 Version = 0x101; Version <= CProcessLaunchParams::EProtocolVersion_Current; ++Version)
+			{
+				DMibTestPath("{nfh}"_f << Version);
+
+				NStream::TCBinaryStreamMemory<> Stream;
+				if (Version == CProcessLaunchParams::EProtocolVersion_Current)
+					Sent.f_Feed(Stream);
+				else
+					fFeedVersion(Stream, Version, Sent);
+
+				CByteVector Data = Stream.f_GetVector();
+				NStream::TCBinaryStreamMemoryRef<> Input(Data);
+
+				auto fExpected = [&](uint32 _Since, auto const &_SentValue, auto const &_DefaultValue)
+					{
+						return Version >= _Since ? _SentValue : _DefaultValue;
+					}
+				;
+
+				CProcessLaunchParams Received;
+				Received.m_Limits[EProcessLimit_CpuTime].m_Value = 2;
+				Received.m_bMakeEffectiveUserReal = !fExpected(0x102, bool(Sent.m_bMakeEffectiveUserReal), bool(Defaults.m_bMakeEffectiveUserReal));
+				Received.m_bMakeEffectiveGroupReal = !fExpected(0x102, bool(Sent.m_bMakeEffectiveGroupReal), bool(Defaults.m_bMakeEffectiveGroupReal));
+				Received.m_bCreateNewProcessGroup = !fExpected(0x104, bool(Sent.m_bCreateNewProcessGroup), bool(Defaults.m_bCreateNewProcessGroup));
+				Received.m_bForceFork = !fExpected(0x107, bool(Sent.m_bForceFork), bool(Defaults.m_bForceFork));
+				Received.m_bLaunchInUserSession = !fExpected(0x108, bool(Sent.m_bLaunchInUserSession), bool(Defaults.m_bLaunchInUserSession));
+				Received.m_bConsoleWithoutWindow = !fExpected(0x109, bool(Sent.m_bConsoleWithoutWindow), bool(Defaults.m_bConsoleWithoutWindow));
+				Received.m_RunAsUser = "ReceivedUser";
+				Received.m_RunAsUserPassword = "ReceivedPassword";
+				Received.m_RunAsGroup = "ReceivedGroup";
+
+				Received.f_Consume(Input);
+
+				DMibExpect(Received.m_Target, ==, Sent.m_Target);
+				DMibExpectTrue(Received.m_Limits.f_FindEqual(EProcessLimit_CpuTime) == nullptr);
+				DMibExpect(Received.m_Limits.f_FindEqual(EProcessLimit_FileSize) != nullptr, ==, Version >= 0x105);
+				DMibExpect(bool(Received.m_bMakeEffectiveUserReal), ==, fExpected(0x102, bool(Sent.m_bMakeEffectiveUserReal), bool(Defaults.m_bMakeEffectiveUserReal)));
+				DMibExpect(bool(Received.m_bMakeEffectiveGroupReal), ==, fExpected(0x102, bool(Sent.m_bMakeEffectiveGroupReal), bool(Defaults.m_bMakeEffectiveGroupReal)));
+				DMibExpect(bool(Received.m_bCreateNewProcessGroup), ==, fExpected(0x104, bool(Sent.m_bCreateNewProcessGroup), bool(Defaults.m_bCreateNewProcessGroup)));
+				DMibExpect(bool(Received.m_bForceFork), ==, fExpected(0x107, bool(Sent.m_bForceFork), bool(Defaults.m_bForceFork)));
+				DMibExpect(bool(Received.m_bLaunchInUserSession), ==, fExpected(0x108, bool(Sent.m_bLaunchInUserSession), bool(Defaults.m_bLaunchInUserSession)));
+				DMibExpect(bool(Received.m_bConsoleWithoutWindow), ==, fExpected(0x109, bool(Sent.m_bConsoleWithoutWindow), bool(Defaults.m_bConsoleWithoutWindow)));
+				DMibExpect(Received.m_RunAsUser, ==, fExpected(0x103, Sent.m_RunAsUser, Defaults.m_RunAsUser));
+				DMibExpectTrue(Received.m_RunAsUserPassword == fExpected(0x106, Sent.m_RunAsUserPassword, Defaults.m_RunAsUserPassword));
+				DMibExpect(Received.m_RunAsGroup, ==, fExpected(0x103, Sent.m_RunAsGroup, Defaults.m_RunAsGroup));
+			}
+		};
+	}
+
 	void CProcessLaunchFeatures_Tests::f_TestRunAs()
 	{
 		DMibTestSuite(CTestCategory("Run As") << CTestGroup("SuperUser"))
@@ -629,7 +877,9 @@ namespace
 			f_TestActorStopAfterExit();
 			f_TestActorDestroyAfterExit();
 			f_TestPriority(false);
-#ifndef DPlatformFamily_Windows
+#ifdef DPlatformFamily_Windows
+			f_TestConsoleWithoutWindow();
+#else
 			f_TestLimits(false);
 			f_TestCloseTreeHoldingOutput(false);
 #endif
@@ -651,6 +901,7 @@ namespace
 #ifndef DPlatformFamily_Windows
 		f_TestRunAs();
 #endif
+		f_TestStreamVersions();
 	}
 
 	DMibTestRegister(CProcessLaunchFeatures_Tests, Malterlib::Process);

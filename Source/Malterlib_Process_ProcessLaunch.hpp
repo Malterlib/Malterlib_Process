@@ -70,6 +70,8 @@ namespace NMib::NProcess
 		_Stream << Temp;
 		Temp = m_bLaunchInUserSession;
 		_Stream << Temp;
+		Temp = m_bConsoleWithoutWindow;
+		_Stream << Temp;
 
 		_Stream << m_CPUUsage;
 		_Stream << m_Elevation;
@@ -87,6 +89,9 @@ namespace NMib::NProcess
 		if (Version > EProtocolVersion_Current || Version < 0x101)
 			DMibError("Invalid process launch params protocol version");
 
+		// Fields absent from older streams take their defaults even when the destination is reused.
+		CProcessLaunchParams const Defaults;
+
 		_Stream >> m_Operation;
 		_Stream >> m_Target;
 		_Stream >> m_Parameters;
@@ -99,6 +104,8 @@ namespace NMib::NProcess
 		_Stream >> m_Environment;
 		if (Version >= 0x105)
 			_Stream >> m_Limits;
+		else
+			m_Limits = Defaults.m_Limits;
 
 		_Stream >> m_LaunchType;
 		_Stream >> m_LaunchPriority;
@@ -134,22 +141,43 @@ namespace NMib::NProcess
 			_Stream >> Temp;
 			m_bMakeEffectiveGroupReal = Temp;
 		}
+		else
+		{
+			m_bMakeEffectiveUserReal = Defaults.m_bMakeEffectiveUserReal;
+			m_bMakeEffectiveGroupReal = Defaults.m_bMakeEffectiveGroupReal;
+		}
+
 		if (Version >= 0x104)
 		{
 			_Stream >> Temp;
 			m_bCreateNewProcessGroup = Temp;
 		}
+		else
+			m_bCreateNewProcessGroup = Defaults.m_bCreateNewProcessGroup;
+
 		if (Version >= 0x107)
 		{
 			_Stream >> Temp;
 			m_bForceFork = Temp;
 		}
+		else
+			m_bForceFork = Defaults.m_bForceFork;
 
 		if (Version >= 0x108)
 		{
 			_Stream >> Temp;
 			m_bLaunchInUserSession = Temp;
 		}
+		else
+			m_bLaunchInUserSession = Defaults.m_bLaunchInUserSession;
+
+		if (Version >= 0x109)
+		{
+			_Stream >> Temp;
+			m_bConsoleWithoutWindow = Temp;
+		}
+		else
+			m_bConsoleWithoutWindow = Defaults.m_bConsoleWithoutWindow;
 
 		_Stream >> m_CPUUsage;
 		_Stream >> m_Elevation;
@@ -159,7 +187,15 @@ namespace NMib::NProcess
 			_Stream >> m_RunAsUser;
 			if (Version >= 0x106)
 				_Stream >> m_RunAsUserPassword;
+			else
+				m_RunAsUserPassword = Defaults.m_RunAsUserPassword;
 			_Stream >> m_RunAsGroup;
+		}
+		else
+		{
+			m_RunAsUser = Defaults.m_RunAsUser;
+			m_RunAsUserPassword = Defaults.m_RunAsUserPassword;
+			m_RunAsGroup = Defaults.m_RunAsGroup;
 		}
 	}
 }

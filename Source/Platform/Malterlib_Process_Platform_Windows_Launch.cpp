@@ -745,7 +745,16 @@ namespace NMib::NProcess::NPlatform
 			if (!mp_LastLaunchOptions.m_bCreateNewProcessGroup && mp_LastLaunchOptions.m_RunAsUser.f_IsEmpty())
 				DMibError("Cannot stop a process without m_bCreateNewProcessGroup set on Windows");
 
-			if (fg_GetSys()->f_IsDll() || (mp_LastLaunchOptions.m_RunAsUser.f_IsEmpty() && GetConsoleWindow()))
+			// A console control event to process group 0 reaches every process attached to the console, the caller included
+			if (!mp_ProcessID)
+				DMibError("Cannot stop a process that was not launched");
+
+			// Console control events stay within the caller's console. A console program launched with m_bConsoleWithoutWindow has its own console.
+			// GetConsoleCP detects the caller's console even when GetConsoleWindow returns null.
+			bool bSharesConsole = mp_LastLaunchOptions.m_RunAsUser.f_IsEmpty() && !mp_LastLaunchOptions.m_bConsoleWithoutWindow && GetConsoleCP() != 0;
+
+			// A DLL host may lack the Malterlib code to attach to the child's console, so the DLL can signal only children that share the host's console.
+			if (fg_GetSys()->f_IsDll() || bSharesConsole)
 			{
 				if (!GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, mp_ProcessID))
 					DMibError("Failed to send GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT): {}"_f << NMib::NPlatform::fg_Win32_GetLastErrorStr());
@@ -763,6 +772,7 @@ namespace NMib::NProcess::NPlatform
 			LaunchParams.m_RunAsUser = mp_LastLaunchOptions.m_RunAsUser;
 			LaunchParams.m_RunAsUserPassword = mp_LastLaunchOptions.m_RunAsUserPassword;
 			LaunchParams.m_bShowLaunched = false;
+			LaunchParams.m_bConsoleWithoutWindow = true;
 
 			if (!CProcessLaunch::fs_LaunchBlock(NFile::CFile::fs_GetProgramPath(), "", StdErr, StdOut, ExitCode, LaunchParams))
 				DMibError("Failed to launch self to signal stop for process: {}{}"_f << StdOut << StdErr);
@@ -955,6 +965,8 @@ namespace NMib::NProcess::NPlatform
 								, nullptr
 								, false
 								, CREATE_UNICODE_ENVIRONMENT
+								| (mp_LastLaunchOptions.m_bCreateNewProcessGroup ? CREATE_NEW_PROCESS_GROUP : 0)
+								| (mp_LastLaunchOptions.m_bConsoleWithoutWindow ? CREATE_NO_WINDOW : 0)
 								, nullptr
 								, (!DirectoryW.f_IsEmpty() ? DirectoryW.f_GetStr() : nullptr)
 								, &StartupInfo
@@ -1723,6 +1735,12 @@ namespace NMib::NProcess::NPlatform
 				{
 					StartupInfo.lpDesktop = fg_AutoConstCast(L"winsta0\\default");
 					CreateProcessFlags |= CREATE_NEW_CONSOLE;
+				}
+				else if (mp_LastLaunchOptions.m_bConsoleWithoutWindow && !pToken)
+				{
+					// CREATE_NO_WINDOW prevents a console window from taking focus when the parent has no console, as with a daemon.
+					// SW_HIDE also hides the first window of a GUI program. The secondary logon service behind CreateProcessWithTokenW lacks CREATE_NO_WINDOW support.
+					CreateProcessFlags |= CREATE_NO_WINDOW;
 				}
 
 				if (mp_LastLaunchOptions.m_bDisplayBusyCursor)
