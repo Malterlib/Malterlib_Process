@@ -701,7 +701,6 @@ namespace NMib::NProcess
 		try
 		{
 #if (DMibSysLogSeverities) != 0
-			// An exception that reaches the actor while it formats or submits the launch log entry aborts the launch before the process starts.
 			if (pState->m_ToLog & ELogFlag_Info)
 			{
 				auto LogScope = pState->f_LogScope();
