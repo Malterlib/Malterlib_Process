@@ -660,6 +660,7 @@ namespace NMib::NProcess
 	/// Log escaping preserves backslashes, so escape sequences in the log can also be literal text from the command line.
 	NStr::CStr CProcessLaunchParams::fs_GetLogCommandLine(NStr::CStr const &_Target, NStr::CStr const &_Parameters)
 	{
+		// The target is a path, which the launchers also end at a NUL, so quoting that stops at one shows the target that is launched.
 		NStr::CStr CommandLine = fs_GetParams({_Target});
 		// The launchers expose no arguments from a parameter string that starts with NUL. CStr treats that string as empty.
 		if (!_Parameters.f_IsEmpty())
