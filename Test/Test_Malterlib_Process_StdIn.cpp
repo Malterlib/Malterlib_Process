@@ -245,6 +245,27 @@ namespace
 							DMibConOutRaw(Input0);
 					};
 				};
+				DMibTestCategory("BlockingReadLine")
+				{
+					DMibTestSuite("Child")
+					{
+						CBlockingStdInReader Reader;
+						NMib::NSys::fg_Thread_Sleep(1.0); // Give the pipe time to reach EOF before reading.
+
+						NMib::NStr::CStr Output = NMib::NStr::CStr::CFormat("[{}]") << Reader.f_TryReadLine();
+						try
+						{
+							while (true)
+								Output += NMib::NStr::CStr::CFormat("[{}]") << Reader.f_ReadLine();
+						}
+						catch (NMib::NException::CException const &_Exception)
+						{
+							Output += NMib::NStr::CStr::CFormat("<{}>") << _Exception.f_GetErrorStr();
+						}
+
+						DMibConOutRaw(Output);
+					};
+				};
 			}
 			else
 			{
@@ -325,6 +346,69 @@ namespace
 						DMibTest(DMibExpr(StdOut) == DMibExpr(RandomString));
 						DMibTest(DMibExpr(ExitCode) == DMibExpr(0u));
 					}
+				};
+
+				DMibTestSuite("BlockingReadLine")
+				{
+					NMib::NThread::CMutual Lock;
+					NMib::NStr::CStr StdOut;
+					NMib::NStr::CStr StdErr;
+					uint32 ExitCode = 66;
+					NMib::NProcess::CProcessLaunchParams Params = fs_GetLaunchParams("Child");
+					NMib::NThread::CMutual LauncherLock;
+					NMib::NProcess::CProcessLaunch *pLauncher = nullptr;
+					NMib::NStorage::TCUniquePointer<NMib::NThread::CThreadObject> pThreadObject;
+
+					Params.m_fOnStateChange = [&](NMib::NProcess::CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)
+						{
+							switch (_State.f_GetTypeID())
+							{
+							case NMib::NProcess::EProcessLaunchState_Exited: NMib::fg_Volatile(ExitCode) = _State.f_Get<NMib::NProcess::EProcessLaunchState_Exited>(); break;
+							case NMib::NProcess::EProcessLaunchState_LaunchFailed:
+								{
+									DMibLock(Lock);
+									StdErr += _State.f_Get<NMib::NProcess::EProcessLaunchState_LaunchFailed>();
+								}
+								break;
+							case NMib::NProcess::EProcessLaunchState_Launched:
+								// The state callback can run before the launcher pointer is set.
+								pThreadObject = NMib::NThread::CThreadObject::fs_StartThread
+									(
+										[&](NMib::NThread::CThreadObject *_pThread) -> aint
+										{
+											DMibLock(LauncherLock);
+											pLauncher->f_SendStdIn("First\nSecond\r\nLast");
+											pLauncher->f_CloseStdIn();
+
+											return 0;
+										}
+										, "TestThread"
+									)
+								;
+								break;
+							}
+						}
+					;
+					Params.m_fOnOutput = [&](NMib::NProcess::EProcessLaunchOutputType _OutputType, NMib::NStr::CStr const &_Output)
+						{
+							DMibLock(Lock);
+							if (_OutputType == NMib::NProcess::EProcessLaunchOutputType_StdOut)
+								StdOut += _Output;
+							else
+								StdErr += _Output;
+						}
+					;
+
+					{
+						LauncherLock.f_Lock();
+						NMib::NProcess::CProcessLaunch Launcher(Params, NMib::NProcess::EProcessLaunchCloseFlag_BlockOnExit);
+						pLauncher = &Launcher;
+						LauncherLock.f_Unlock();
+					}
+
+					DMibExpect(StdErr, ==, "");
+					DMibExpect(StdOut, ==, "[First][Second][Last]<End of file>");
+					DMibExpect(ExitCode, ==, 0u);
 				};
 			}
 		};

@@ -91,11 +91,14 @@ namespace NMib::NProcess
 		bool f_ReadPrompt(CPromptParams const &_Params, NStr::CStr &_Result);
 
 	private:
+		bool fp_ReadBufferedLine(NStr::CStr &o_Line);
+
 		NThread::CMutual mp_Lock;
 		NStr::CStr mp_Buffer;
 		NStr::CStr mp_Errors;
 		NThread::CEventAutoReset mp_Event;
 		NStorage::TCUniquePointer<CStdInReader> mp_pStdInReader;
+		bool mp_bEndOfFile = false;
 	};
 }
 

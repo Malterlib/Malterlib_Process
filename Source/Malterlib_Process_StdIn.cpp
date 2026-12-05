@@ -17,7 +17,11 @@ namespace NMib::NProcess
 					if (_Type == EStdInReaderOutputType_StdIn)
 						mp_Buffer += _Input;
 					else
+					{
+						if (_Type == EStdInReaderOutputType_EndOfFile)
+							mp_bEndOfFile = true;
 						mp_Errors += _Input;
+					}
 					mp_Event.f_Signal();
 				}
 				, EStdInReaderFlag_Exclusive
@@ -32,18 +36,34 @@ namespace NMib::NProcess
 		mp_pStdInReader.f_Clear();
 	}
 
+	// Requires mp_Lock.
+	bool CBlockingStdInReader::fp_ReadBufferedLine(NStr::CStr &o_Line)
+	{
+		if (mp_Buffer.f_FindChar('\n') >= 0)
+		{
+			o_Line = NStr::fg_GetStrLineSep(mp_Buffer);
+			return true;
+		}
+
+		if (mp_Errors.f_IsEmpty())
+			return false;
+
+		if (mp_bEndOfFile && !mp_Buffer.f_IsEmpty())
+		{
+			o_Line = NStr::fg_GetStrLineSep(mp_Buffer);
+			return true;
+		}
+
+		DMibError(mp_Errors);
+	}
+
 	NStr::CStr CBlockingStdInReader::f_TryReadLine()
 	{
-		{
-			DMibLock(mp_Lock);
-			if (!mp_Errors.f_IsEmpty())
-				DMibError(mp_Errors);
+		DMibLock(mp_Lock);
 
-			aint iNewLine = mp_Buffer.f_FindChar('\n');
-			if (iNewLine >= 0)
-				return NStr::fg_GetStrLineSep(mp_Buffer);
-		}
-		return NStr::CStr();
+		NStr::CStr Line;
+		fp_ReadBufferedLine(Line);
+		return Line;
 	}
 
 	NStr::CStr CBlockingStdInReader::f_ReadLine()
@@ -53,18 +73,16 @@ namespace NMib::NProcess
 			{
 				DMibLock(mp_Lock);
 
-				if (!mp_Errors.f_IsEmpty())
-					DMibError(mp_Errors);
-
-				aint iNewLine = mp_Buffer.f_FindChar('\n');
-				if (iNewLine >= 0)
-					return NStr::fg_GetStrLineSep(mp_Buffer);
+				NStr::CStr Line;
+				if (fp_ReadBufferedLine(Line))
+					return Line;
 			}
 			mp_Event.f_Wait();
 		}
 		return NStr::CStr();
 	}
 
+	// End of file submits a nonempty answer.
 	bool CBlockingStdInReader::f_ReadPrompt(CPromptParams const &_Params, NStr::CStr &_Result)
 	{
 		bool bAborted = false;
@@ -78,9 +96,6 @@ namespace NMib::NProcess
 		{
 			{
 				DMibLock(mp_Lock);
-
-				if (!mp_Errors.f_IsEmpty())
-					DMibError(mp_Errors);
 
 				if (!mp_Buffer.f_IsEmpty())
 				{
@@ -125,6 +140,14 @@ namespace NMib::NProcess
 					}
 
 					mp_Buffer = mp_Buffer.f_Extract(iUTFChar.f_GetLastWholeCodePointPos());
+				}
+
+				if (!bCompleted && !bAborted && !mp_Errors.f_IsEmpty())
+				{
+					if (!mp_bEndOfFile || Result.f_IsEmpty())
+						DMibError(mp_Errors);
+
+					bCompleted = true;
 				}
 			}
 			if (!bCompleted && !bAborted)
