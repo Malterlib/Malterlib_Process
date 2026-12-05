@@ -48,6 +48,7 @@ namespace
 		void f_TestTerminateOrphanedTree(bool _bForceFork);
 		void f_TestActorDestroyAfterExit();
 		void f_TestActorStopAfterExit();
+		void f_TestActorUnfinishedLineBound();
 
 #ifndef DPlatformFamily_Windows
 		void f_TestCloseTreeHoldingOutput(bool _bForceFork);
@@ -318,6 +319,78 @@ namespace
 
 			uint32 TerminateExitCode = co_await LaunchActor(&CProcessLaunchActor::f_TerminateProcessTree).f_Timeout(30.0, "Timed out terminating after the exit");
 			DMibExpect(TerminateExitCode, ==, 5);
+
+			co_return {};
+		};
+	}
+
+	void CProcessLaunchFeatures_Tests::f_TestActorUnfinishedLineBound()
+	{
+		DMibTestSuite("Actor Unfinished Line Bound") -> NConcurrency::TCFuture<void>
+		{
+			constexpr umint c_nLineChars = 4 * CProcessLaunchActor::mc_MaxUnfinishedLineLength;
+
+			if (fg_TestReportFlags() & ETestReportFlag_ProcessRecursive)
+			{
+				CStr Line;
+				for (umint iChar = 0; iChar < c_nLineChars; ++iChar)
+					Line.f_AddChar('x');
+
+				DMibConOutRaw(Line);
+				co_return {};
+			}
+
+			TCVector<CStr> RecursiveLaunchParams = {"--test", fg_TestGetCurrentPath(), "--process-recursive", "--logger", "Null"};
+			RecursiveLaunchParams.f_Insert(fs_GetTestGroups());
+
+			NConcurrency::TCActor<CProcessLaunchActor> LaunchActor = fg_Construct();
+			auto DestroyLaunchActor = co_await NConcurrency::fg_AsyncDestroy(LaunchActor);
+
+			CProcessLaunchActor::CLaunch Launch(CProcessLaunchParams::fs_LaunchExecutable(CFile::fs_GetProgramPath(), RecursiveLaunchParams, CFile::fs_GetCurrentDirectory(), nullptr));
+
+			NStorage::TCSharedPointer<TCVector<umint>> pLineCharsPerOutput = fg_Construct();
+			Launch.m_Params.m_fOnOutput = [pLineCharsPerOutput](EProcessLaunchOutputType _OutputType, CStr const &_Output)
+				{
+					if (_OutputType != EProcessLaunchOutputType_StdOut)
+						return;
+
+					umint nLineChars = 0;
+					for (ch8 const *pChar = _Output.f_GetStr(); *pChar; ++pChar)
+					{
+						if (*pChar == 'x')
+							++nLineChars;
+					}
+
+					if (nLineChars)
+						pLineCharsPerOutput->f_Insert(nLineChars);
+				}
+			;
+
+			NConcurrency::TCPromiseFuturePair<uint32> ExitedPromise;
+			Launch.m_Params.m_fOnStateChange = [ExitedPromise = fg_Move(ExitedPromise.m_Promise)](CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)
+				{
+					if (_State.f_GetTypeID() == EProcessLaunchState_Exited)
+						ExitedPromise.f_SetResult(_State.f_Get<EProcessLaunchState_Exited>());
+				}
+			;
+
+			auto LaunchSubscription = co_await LaunchActor(&CProcessLaunchActor::f_Launch, fg_Move(Launch), NConcurrency::fg_CurrentActor());
+
+			uint32 ExitCode = co_await fg_Move(ExitedPromise.m_Future).f_Timeout(60.0, "Timed out waiting for the exit");
+			DMibExpect(ExitCode, ==, 0);
+
+			// The launch actor passes on the output it flushes at the exit before it passes on the exit
+			umint nTotalLineChars = 0;
+			umint nMaxLineCharsPerOutput = 0;
+			for (umint nLineChars : *pLineCharsPerOutput)
+			{
+				nTotalLineChars += nLineChars;
+				nMaxLineCharsPerOutput = fg_Max(nMaxLineCharsPerOutput, nLineChars);
+			}
+
+			DMibExpect(nTotalLineChars, ==, c_nLineChars);
+			DMibExpect(nMaxLineCharsPerOutput, <, 2 * CProcessLaunchActor::mc_MaxUnfinishedLineLength);
+			DMibExpect(pLineCharsPerOutput->f_GetLen(), >, 2);
 
 			co_return {};
 		};
@@ -876,6 +949,7 @@ namespace
 			f_TestTerminateOrphanedTree(false);
 			f_TestActorStopAfterExit();
 			f_TestActorDestroyAfterExit();
+			f_TestActorUnfinishedLineBound();
 			f_TestPriority(false);
 #ifdef DPlatformFamily_Windows
 			f_TestConsoleWithoutWindow();
