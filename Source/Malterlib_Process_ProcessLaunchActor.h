@@ -92,6 +92,8 @@ namespace NMib::NProcess
 
 		static NConcurrency::TCFuture<CSimpleLaunchResult> fs_LaunchSimple(CSimpleLaunch _SimpleLaunch);
 
+		static constexpr umint mc_MaxUnfinishedLineLength = 1024 * 1024; // Whole line output passes on a longer unfinished line without waiting for its end
+
 	protected:
 		enum class EStop
 		{
