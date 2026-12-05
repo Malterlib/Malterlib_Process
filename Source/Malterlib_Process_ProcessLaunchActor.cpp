@@ -415,13 +415,21 @@ namespace NMib::NProcess
 							break;
 					}
 					umint nFinishedChars = pFinishedOutput - pStartParse;
-					if (!nFinishedChars)
+					if (OutputBuffer.f_GetLen() - nFinishedChars > mc_MaxUnfinishedLineLength)
+					{
+						// The launched process isn't trusted to end its lines, so a line that never ends must not grow the buffer without bound
+						Output = fg_Move(OutputBuffer);
+					}
+					else if (!nFinishedChars)
 					{
 						m_OutputBuffersParsedChars[_OutputType] = pParse - pStartParse;
 						return;
 					}
-					Output = OutputBuffer.f_Extract(0, nFinishedChars);
-					fg_StrDelete(OutputBuffer, 0, nFinishedChars);
+					else
+					{
+						Output = OutputBuffer.f_Extract(0, nFinishedChars);
+						fg_StrDelete(OutputBuffer, 0, nFinishedChars);
+					}
 					m_OutputBuffersParsedChars[_OutputType] = 0;
 				}
 
