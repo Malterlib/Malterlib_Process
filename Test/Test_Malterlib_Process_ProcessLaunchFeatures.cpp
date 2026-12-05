@@ -328,41 +328,84 @@ namespace
 	{
 		DMibTestSuite("Actor Unfinished Line Bound") -> NConcurrency::TCFuture<void>
 		{
-			constexpr umint c_nLineChars = 4 * CProcessLaunchActor::mc_MaxUnfinishedLineLength;
+			// The limit is a whole number of these characters. The launched process fills the unfinished line to the limit, then writes the first one,
+			// two or three bytes of a character alone and writes the rest only after the test has received the output that passes the limit, so the
+			// read that passes the limit ends in the middle of that character whatever the pipe reads are.
+			constexpr ch8 const *c_pLineCharacter = "\xF0\x9F\x98\x80";
+			constexpr umint c_nLineCharacterBytes = 4;
+			constexpr umint c_nSplitCharacters = 3;
+			constexpr umint c_nLineBytes = (c_nSplitCharacters + 1) * CProcessLaunchActor::mc_MaxUnfinishedLineLength;
+			static_assert(CProcessLaunchActor::mc_MaxUnfinishedLineLength % c_nLineCharacterBytes == 0);
 
 			if (fg_TestReportFlags() & ETestReportFlag_ProcessRecursive)
 			{
-				CStr Line;
-				for (umint iChar = 0; iChar < c_nLineChars; ++iChar)
-					Line.f_AddChar('x');
+				CStr LimitCharacters;
+				for (umint iByte = c_nLineCharacterBytes; iByte < CProcessLaunchActor::mc_MaxUnfinishedLineLength; iByte += c_nLineCharacterBytes)
+					LimitCharacters += c_pLineCharacter;
 
-				DMibConOutRaw(Line);
+				CStr AcknowledgeDirectory = fg_GetSys()->f_GetEnvironmentVariable("MibTestUnfinishedLineAcknowledgeDirectory");
+
+				DMibConOutRaw(LimitCharacters + c_pLineCharacter);
+				for (umint nSplitBytes = 1; nSplitBytes <= c_nSplitCharacters; ++nSplitBytes)
+				{
+					DMibConOutRaw(CStr(c_pLineCharacter, nSplitBytes));
+
+					CStr AcknowledgeFile = AcknowledgeDirectory / ("{}"_f << nSplitBytes);
+					CStopwatch Stopwatch(true);
+					while (!CFile::fs_FileExists(AcknowledgeFile) && Stopwatch.f_GetTime() < 50.0)
+						co_await NConcurrency::fg_Timeout(0.01);
+
+					DMibConOutRaw(CStr(c_pLineCharacter + nSplitBytes, c_nLineCharacterBytes - nSplitBytes) + LimitCharacters);
+				}
+
 				co_return {};
 			}
 
 			TCVector<CStr> RecursiveLaunchParams = {"--test", fg_TestGetCurrentPath(), "--process-recursive", "--logger", "Null"};
 			RecursiveLaunchParams.f_Insert(fs_GetTestGroups());
 
+			// The suite lock keeps concurrent runs of this suite in one deployment apart, so the directory belongs to this run.
+			CStr AcknowledgeDirectory = CFile::fs_GetProgramDirectory() / "TestProcess_UnfinishedLineBound";
+			if (CFile::fs_FileExists(AcknowledgeDirectory, EFileAttrib_Directory))
+				CFile::fs_DeleteDirectoryRecursive(AcknowledgeDirectory, true);
+			CFile::fs_CreateDirectory(AcknowledgeDirectory);
+			fg_TestAddCleanupPath(AcknowledgeDirectory);
+
 			NConcurrency::TCActor<CProcessLaunchActor> LaunchActor = fg_Construct();
 			auto DestroyLaunchActor = co_await NConcurrency::fg_AsyncDestroy(LaunchActor);
 
 			CProcessLaunchActor::CLaunch Launch(CProcessLaunchParams::fs_LaunchExecutable(CFile::fs_GetProgramPath(), RecursiveLaunchParams, CFile::fs_GetCurrentDirectory(), nullptr));
+			Launch.m_Params.m_Environment["MibTestUnfinishedLineAcknowledgeDirectory"] = AcknowledgeDirectory;
 
-			NStorage::TCSharedPointer<TCVector<umint>> pLineCharsPerOutput = fg_Construct();
-			Launch.m_Params.m_fOnOutput = [pLineCharsPerOutput](EProcessLaunchOutputType _OutputType, CStr const &_Output)
+			struct CReceivedOutput
+			{
+				TCVector<umint> m_LineBytesPerOutput;
+				umint m_nInvalidUTF8Outputs = 0;
+			};
+
+			NStorage::TCSharedPointer<CReceivedOutput> pReceived = fg_Construct();
+			Launch.m_Params.m_fOnOutput = [pReceived, AcknowledgeDirectory](EProcessLaunchOutputType _OutputType, CStr const &_Output)
 				{
 					if (_OutputType != EProcessLaunchOutputType_StdOut)
 						return;
 
-					umint nLineChars = 0;
+					if (!fg_IsValidUTF8(_Output))
+						++pReceived->m_nInvalidUTF8Outputs;
+
+					// The line character is the only output that isn't ASCII
+					umint nLineBytes = 0;
 					for (ch8 const *pChar = _Output.f_GetStr(); *pChar; ++pChar)
 					{
-						if (*pChar == 'x')
-							++nLineChars;
+						if (uch8(*pChar) > 0x7F)
+							++nLineBytes;
 					}
 
-					if (nLineChars)
-						pLineCharsPerOutput->f_Insert(nLineChars);
+					if (!nLineBytes)
+						return;
+
+					// Until the exit, the launch passes on line characters only when it has read past the limit
+					pReceived->m_LineBytesPerOutput.f_Insert(nLineBytes);
+					CFile::fs_WriteStringToFile(AcknowledgeDirectory / ("{}"_f << pReceived->m_LineBytesPerOutput.f_GetLen()), "", false);
 				}
 			;
 
@@ -380,17 +423,18 @@ namespace
 			DMibExpect(ExitCode, ==, 0);
 
 			// The launch actor passes on the output it flushes at the exit before it passes on the exit
-			umint nTotalLineChars = 0;
-			umint nMaxLineCharsPerOutput = 0;
-			for (umint nLineChars : *pLineCharsPerOutput)
+			umint nTotalLineBytes = 0;
+			umint nMaxLineBytesPerOutput = 0;
+			for (umint nLineBytes : pReceived->m_LineBytesPerOutput)
 			{
-				nTotalLineChars += nLineChars;
-				nMaxLineCharsPerOutput = fg_Max(nMaxLineCharsPerOutput, nLineChars);
+				nTotalLineBytes += nLineBytes;
+				nMaxLineBytesPerOutput = fg_Max(nMaxLineBytesPerOutput, nLineBytes);
 			}
 
-			DMibExpect(nTotalLineChars, ==, c_nLineChars);
-			DMibExpect(nMaxLineCharsPerOutput, <, 2 * CProcessLaunchActor::mc_MaxUnfinishedLineLength);
-			DMibExpect(pLineCharsPerOutput->f_GetLen(), >, 2);
+			DMibExpect(nTotalLineBytes, ==, c_nLineBytes);
+			DMibExpect(nMaxLineBytesPerOutput, <, 2 * CProcessLaunchActor::mc_MaxUnfinishedLineLength);
+			DMibExpect(pReceived->m_LineBytesPerOutput.f_GetLen(), >, c_nSplitCharacters);
+			DMibExpect(pReceived->m_nInvalidUTF8Outputs, ==, 0);
 
 			co_return {};
 		};

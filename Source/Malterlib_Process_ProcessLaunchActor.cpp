@@ -385,6 +385,32 @@ namespace NMib::NProcess
 				;
 			}
 
+			// The number of bytes at the end of _Output that begin a UTF-8 character without its last byte, at most 3
+			static aint fs_IncompleteUTF8SuffixLength(NStr::CStr const &_Output)
+			{
+				aint nChars = _Output.f_GetLen();
+				auto *pChars = (uch8 const *)_Output.f_GetStr();
+				for (aint nFromEnd = 1; nFromEnd <= fg_Min(nChars, aint(3)); ++nFromEnd)
+				{
+					uch8 Char = pChars[nChars - nFromEnd];
+					if ((Char & 0xC0) == 0x80)
+						continue;
+
+					if ((Char & 0xC0) != 0xC0)
+						return 0;
+
+					aint nSequenceChars = 4;
+					if ((Char & 0xE0) == 0xC0)
+						nSequenceChars = 2;
+					else if ((Char & 0xF0) == 0xE0)
+						nSequenceChars = 3;
+
+					return nSequenceChars > nFromEnd ? nFromEnd : 0;
+				}
+
+				return 0;
+			}
+
 			void f_ProcessOutput(EProcessLaunchOutputType _OutputType, bool _bFlush)
 			{
 				if (!m_bWholeLineOutput)
@@ -417,19 +443,19 @@ namespace NMib::NProcess
 					umint nFinishedChars = pFinishedOutput - pStartParse;
 					if (OutputBuffer.f_GetLen() - nFinishedChars > mc_MaxUnfinishedLineLength)
 					{
-						// The launched process isn't trusted to end its lines, so a line that never ends must not grow the buffer without bound
-						Output = fg_Move(OutputBuffer);
+						// The launched process isn't trusted to end its lines, so a line that never ends must not grow the buffer without bound.
+						// A line longer than the limit is passed on as finished, in pieces that line based consumers see as lines of their own, and
+						// standard processes don't write such lines. An incomplete UTF-8 character stays for the next read.
+						// Whole line output is text: a NUL byte ends it in the pipe readers, in this buffer and in the consumers of the output.
+						nFinishedChars = OutputBuffer.f_GetLen() - fs_IncompleteUTF8SuffixLength(OutputBuffer);
 					}
 					else if (!nFinishedChars)
 					{
 						m_OutputBuffersParsedChars[_OutputType] = pParse - pStartParse;
 						return;
 					}
-					else
-					{
-						Output = OutputBuffer.f_Extract(0, nFinishedChars);
-						fg_StrDelete(OutputBuffer, 0, nFinishedChars);
-					}
+					Output = OutputBuffer.f_Extract(0, nFinishedChars);
+					fg_StrDelete(OutputBuffer, 0, nFinishedChars);
 					m_OutputBuffersParsedChars[_OutputType] = 0;
 				}
 
@@ -440,6 +466,8 @@ namespace NMib::NProcess
 				if (!ThisActor)
 					return; // Already deleted
 
+				// Nothing bounds the output queued here when the filter, logging or callbacks are slower than the process writes: the
+				// pipe is read without waiting for them, for every read as well as for the pieces of a long line
 				NConcurrency::g_Dispatch(ThisActor) / [pThis = m_pThis, _OutputType, Output = fg_Move(Output), ToLog = m_ToLog, LogName = m_LogName]() mutable
 					{
 						auto &Internal = *pThis->mp_pInternal;
