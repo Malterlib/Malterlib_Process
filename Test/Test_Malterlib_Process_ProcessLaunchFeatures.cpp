@@ -9,6 +9,7 @@
 #include <Mib/Cryptography/RandomID>
 #include <Mib/Time/Stopwatch>
 #include <Mib/Process/ProcessLaunchActor>
+#include <Mib/Process/StdInActor>
 #include <Mib/Concurrency/AsyncDestroy>
 #include <Mib/Stream/Streams/Vector>
 
@@ -49,6 +50,7 @@ namespace
 		void f_TestTerminateOrphanedTree(bool _bForceFork);
 		void f_TestActorDestroyAfterExit();
 		void f_TestActorStopAfterExit();
+		void f_TestActorUnfinishedLineBound();
 
 #ifndef DPlatformFamily_Windows
 		void f_TestCloseTreeHoldingOutput(bool _bForceFork);
@@ -329,6 +331,114 @@ namespace
 
 			uint32 TerminateExitCode = co_await LaunchActor(&CProcessLaunchActor::f_TerminateProcessTree).f_Timeout(30.0, "Timed out terminating after the exit");
 			DMibExpect(TerminateExitCode, ==, 5);
+
+			co_return {};
+		};
+	}
+
+	void CProcessLaunchFeatures_Tests::f_TestActorUnfinishedLineBound()
+	{
+		DMibTestSuite("Actor Unfinished Line Bound") -> NConcurrency::TCFuture<void>
+		{
+			// Fill the buffer exactly, then write only the first one, two or three bytes of the next character. Wait for the parent to
+			// acknowledge the fragment before completing the character. This forces the read that crosses the limit to end inside a UTF-8
+			// sequence.
+			constexpr ch8 const *c_pLineCharacter = "\xF0\x9F\x98\x80";
+			constexpr umint c_nLineCharacterBytes = 4;
+			constexpr umint c_nSplitCharacters = 3;
+			constexpr umint c_nLineBytes = (c_nSplitCharacters + 1) * CProcessLaunchActor::mc_MaxUnfinishedLineLength;
+			static_assert(CProcessLaunchActor::mc_MaxUnfinishedLineLength % c_nLineCharacterBytes == 0);
+
+			if (fg_TestReportFlags() & ETestReportFlag_ProcessRecursive)
+			{
+				CStr LimitCharacters;
+				for (umint iByte = c_nLineCharacterBytes; iByte < CProcessLaunchActor::mc_MaxUnfinishedLineLength; iByte += c_nLineCharacterBytes)
+					LimitCharacters += c_pLineCharacter;
+
+				NConcurrency::TCActor<CStdInActor> StdInActor = fg_Construct();
+				auto DestroyStdInActor = co_await NConcurrency::fg_AsyncDestroy(StdInActor);
+
+				DMibConOutRaw(LimitCharacters + c_pLineCharacter);
+				for (umint nSplitBytes = 1; nSplitBytes <= c_nSplitCharacters; ++nSplitBytes)
+				{
+					DMibConOutRaw(CStr(c_pLineCharacter, nSplitBytes));
+
+					co_await StdInActor(&CStdInActor::f_ReadLine).f_Timeout(50.0, "Timed out waiting for the parent to acknowledge the output");
+
+					DMibConOutRaw(CStr(c_pLineCharacter + nSplitBytes, c_nLineCharacterBytes - nSplitBytes) + LimitCharacters);
+				}
+
+				co_return {};
+			}
+
+			TCVector<CStr> RecursiveLaunchParams = {"--test", fg_TestGetCurrentPath(), "--process-recursive", "--logger", "Null"};
+			RecursiveLaunchParams.f_Insert(fs_GetTestGroups());
+
+			NConcurrency::TCActor<CProcessLaunchActor> LaunchActor = fg_Construct();
+			auto DestroyLaunchActor = co_await NConcurrency::fg_AsyncDestroy(LaunchActor);
+
+			CProcessLaunchActor::CLaunch Launch(CProcessLaunchParams::fs_LaunchExecutable(CFile::fs_GetProgramPath(), RecursiveLaunchParams, CFile::fs_GetCurrentDirectory(), nullptr));
+
+			struct CReceivedOutput
+			{
+				TCVector<umint> m_LineBytesPerOutput;
+				umint m_nInvalidUTF8Outputs = 0;
+				NConcurrency::TCFutureVector<void> m_Acknowledgements;
+			};
+
+			NStorage::TCSharedPointer<CReceivedOutput> pReceived = fg_Construct();
+			Launch.m_Params.m_fOnOutput = [pReceived, LaunchActorWeak = LaunchActor.f_Weak()](EProcessLaunchOutputType _OutputType, CStr const &_Output)
+				{
+					if (_OutputType != EProcessLaunchOutputType_StdOut)
+						return;
+
+					if (!fg_IsValidUTF8(_Output))
+						++pReceived->m_nInvalidUTF8Outputs;
+
+					// Only the repeated four-byte character contributes non-ASCII bytes.
+					umint nLineBytes = 0;
+					for (ch8 const *pChar = _Output.f_GetStr(); *pChar; ++pChar)
+					{
+						if (uch8(*pChar) > 0x7F)
+							++nLineBytes;
+					}
+
+					if (!nLineBytes)
+						return;
+
+					pReceived->m_LineBytesPerOutput.f_Insert(nLineBytes);
+					if (auto LaunchActor = LaunchActorWeak.f_Lock())
+						LaunchActor(&CProcessLaunchActor::f_SendStdIn, CStrIO("\n")) > pReceived->m_Acknowledgements;
+				}
+			;
+
+			NConcurrency::TCPromiseFuturePair<uint32> ExitedPromise;
+			Launch.m_Params.m_fOnStateChange = [ExitedPromise = fg_Move(ExitedPromise.m_Promise)](CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)
+				{
+					if (_State.f_GetTypeID() == EProcessLaunchState_Exited)
+						ExitedPromise.f_SetResult(_State.f_Get<EProcessLaunchState_Exited>());
+				}
+			;
+
+			auto LaunchSubscription = co_await LaunchActor(&CProcessLaunchActor::f_Launch, fg_Move(Launch), NConcurrency::fg_CurrentActor());
+
+			uint32 ExitCode = co_await fg_Move(ExitedPromise.m_Future).f_Timeout(60.0, "Timed out waiting for the process exit notification");
+			DMibExpect(ExitCode, ==, 0);
+			co_await NConcurrency::fg_AllDone(pReceived->m_Acknowledgements);
+
+			// The actor queues the last fragment before the exit notification.
+			umint nTotalLineBytes = 0;
+			umint nMaxLineBytesPerOutput = 0;
+			for (umint nLineBytes : pReceived->m_LineBytesPerOutput)
+			{
+				nTotalLineBytes += nLineBytes;
+				nMaxLineBytesPerOutput = fg_Max(nMaxLineBytesPerOutput, nLineBytes);
+			}
+
+			DMibExpect(nTotalLineBytes, ==, c_nLineBytes);
+			DMibExpect(nMaxLineBytesPerOutput, <, 2 * CProcessLaunchActor::mc_MaxUnfinishedLineLength);
+			DMibExpect(pReceived->m_LineBytesPerOutput.f_GetLen(), >, c_nSplitCharacters);
+			DMibExpect(pReceived->m_nInvalidUTF8Outputs, ==, 0);
 
 			co_return {};
 		};
@@ -971,6 +1081,7 @@ namespace
 			f_TestTerminateOrphanedTree(false);
 			f_TestActorStopAfterExit();
 			f_TestActorDestroyAfterExit();
+			f_TestActorUnfinishedLineBound();
 			f_TestPriority(false);
 #ifdef DPlatformFamily_Windows
 			f_TestConsoleWithoutWindow();

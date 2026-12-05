@@ -92,6 +92,8 @@ namespace NMib::NProcess
 
 		static NConcurrency::TCFuture<CSimpleLaunchResult> fs_LaunchSimple(CSimpleLaunch _SimpleLaunch);
 
+		static constexpr umint mc_MaxUnfinishedLineLength = 1024 * 1024; // The actor may split longer lines across callbacks.
+
 	protected:
 		enum class EStop
 		{

@@ -385,6 +385,32 @@ namespace NMib::NProcess
 				;
 			}
 
+			// A pipe read can split a four-byte UTF-8 sequence after any of its first three bytes. This check assumes valid UTF-8.
+			static aint fs_IncompleteUTF8SuffixLength(NStr::CStr const &_Output)
+			{
+				aint nChars = _Output.f_GetLen();
+				auto *pChars = (uch8 const *)_Output.f_GetStr();
+				for (aint nFromEnd = 1; nFromEnd <= fg_Min(nChars, aint(3)); ++nFromEnd)
+				{
+					uch8 Char = pChars[nChars - nFromEnd];
+					if ((Char & 0xC0) == 0x80)
+						continue;
+
+					if ((Char & 0xC0) != 0xC0)
+						return 0;
+
+					aint nSequenceChars = 4;
+					if ((Char & 0xE0) == 0xC0)
+						nSequenceChars = 2;
+					else if ((Char & 0xF0) == 0xE0)
+						nSequenceChars = 3;
+
+					return nSequenceChars > nFromEnd ? nFromEnd : 0;
+				}
+
+				return 0;
+			}
+
 			void f_ProcessOutput(EProcessLaunchOutputType _OutputType, bool _bFlush)
 			{
 				if (!m_bWholeLineOutput)
@@ -415,7 +441,13 @@ namespace NMib::NProcess
 							break;
 					}
 					umint nFinishedChars = pFinishedOutput - pStartParse;
-					if (!nFinishedChars)
+					if (OutputBuffer.f_GetLen() - nFinishedChars > mc_MaxUnfinishedLineLength)
+					{
+						// Release overlong fragments so a child that never writes a newline cannot grow the buffer indefinitely. Exclude a partial
+						// UTF-8 character from the fragment. The deletion below can discard the suffix if the buffer contains an interior NUL.
+						nFinishedChars = OutputBuffer.f_GetLen() - fs_IncompleteUTF8SuffixLength(OutputBuffer);
+					}
+					else if (!nFinishedChars)
 					{
 						m_OutputBuffersParsedChars[_OutputType] = pParse - pStartParse;
 						return;
