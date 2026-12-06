@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include <Mib/Test/Test>
+#include <Mib/Test/Exception>
 #include <Mib/Process/StdIn>
 #include <Mib/Process/ProcessLaunch>
 #include <Mib/Concurrency/ConcurrencyManager>
+#include <Mib/Cryptography/UUID>
 
 #ifdef DPlatformFamily_Windows
 #	include <Windows.h>
@@ -194,6 +196,91 @@ namespace
 			}
 		};
 #endif
+
+		DMibTestSuite("FileInput")
+		{
+			if (!(NTest::fg_TestReportFlags() & NTest::ETestReportFlag_ProcessRecursive))
+			{
+				NStr::CStr Output;
+				NStr::CStr Error;
+				uint32 ExitCode = 1;
+				bool bLaunched = NProcess::CProcessLaunch::fs_LaunchBlock
+					(
+						NFile::CFile::fs_GetProgramPath()
+						, {"--test", NTest::fg_TestGetCurrentPath(), "--process-recursive"}
+						, Output
+						, Error
+						, ExitCode
+					)
+				;
+				DMibExpectTrue(bLaunched);
+				DMibExpect(ExitCode, ==, 0);
+				if (ExitCode)
+					DMibConErrOut("{}{}", Output, Error);
+
+				return;
+			}
+
+			NStr::CStr TempDirectory = NFile::CFile::fs_GetTemporaryDirectory();
+			NFile::CFile::fs_CreateDirectory(TempDirectory);
+			NStr::CStr InputFile = TempDirectory / (NStr::CStr::CFormat("MalterlibStdInFileInput_{}.txt") << NCryptography::fg_GetRandomUuidString());
+			NFile::CFile::fs_WriteStringToFile(InputFile, "First\nLast", false);
+			auto DeleteInputFile = g_OnScopeExit / [&]
+				{
+					NFile::CFile::fs_DeleteFile(InputFile);
+				}
+			;
+
+#ifdef DPlatformFamily_Windows
+			HANDLE pSavedInput = GetStdHandle(STD_INPUT_HANDLE);
+			HANDLE pInput = CreateFileW(NStr::CWStr(InputFile).f_GetStr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+			DMibAssertTrue(pInput != INVALID_HANDLE_VALUE);
+			SetStdHandle(STD_INPUT_HANDLE, pInput);
+			auto RestoreInput = g_OnScopeExit / [&]
+				{
+					SetStdHandle(STD_INPUT_HANDLE, pSavedInput);
+					CloseHandle(pInput);
+				}
+			;
+
+			auto fOpenReader = []
+				{
+					NProcess::CBlockingStdInReader Reader;
+				}
+			;
+			DMibExpectException(fOpenReader(), DMibErrorInstance("Stdin handle is not of a supported type (char or pipe)"));
+#else
+			int SavedInput = dup(0);
+			DMibAssert(SavedInput, >=, 0);
+			auto RestoreInput = g_OnScopeExit / [&]
+				{
+					dup2(SavedInput, 0);
+					close(SavedInput);
+				}
+			;
+			int Input = open(InputFile.f_GetStr(), O_RDONLY);
+			DMibAssert(Input, >=, 0);
+			int RedirectResult = dup2(Input, 0);
+			close(Input);
+			DMibAssert(RedirectResult, ==, 0);
+
+			NStr::CStr Output;
+			{
+				NProcess::CBlockingStdInReader Reader;
+				try
+				{
+					while (true)
+						Output += NStr::CStr::CFormat("[{}]") << Reader.f_ReadLine();
+				}
+				catch (NException::CException const &_Exception)
+				{
+					Output += NStr::CStr::CFormat("<{}>") << _Exception.f_GetErrorStr();
+				}
+			}
+
+			DMibExpect(Output, ==, "[First][Last]<End of file>");
+#endif
+		};
 
 		DMibTestSuite("DeferredModeRestoration")
 		{

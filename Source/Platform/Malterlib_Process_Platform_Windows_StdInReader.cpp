@@ -556,7 +556,7 @@ namespace NMib::NProcess::NPlatform
 
 void *NMib::NProcess::NPlatform::fg_Process_StdInReader_Open(NMib::NProcess::CStdInReaderParams &&_Params)
 {
-	NStorage::TCUniquePointer<CWindowsStdInReaderImplementation> pNew; // First because we want it to be destroyed after pReader in case of exception in f_Init
+	NStorage::TCUniquePointer<CWindowsStdInReaderImplementation> pNew;
 	NStorage::TCUniquePointer<CWindowsStdInReader> pReader = fg_Construct(fg_Move(_Params));
 
 	auto &Params = *pReader->m_pParams;
@@ -594,13 +594,16 @@ void *NMib::NProcess::NPlatform::fg_Process_StdInReader_Open(NMib::NProcess::CSt
 			if (pImp || pLoop || !pNew->f_NeedsIoLoop())
 			{
 				if (!pImp)
+				{
 					pImp = pNew.f_Get();
+					// A linked reader's destructor needs the implementation in the subsystem.
+					pImp->f_Init(pLoop);
+				}
 
 				pImp->m_Readers.f_Insert(*pReader);
 
 				if (!SubSystem.m_pStdInReaderImp)
 				{
-					pImp->f_Init(pLoop);
 					SubSystem.m_pStdInReaderImp = fg_Move(pNew);
 
 					if (SubSystem.m_nClosing)
