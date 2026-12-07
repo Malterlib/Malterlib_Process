@@ -1405,11 +1405,7 @@ namespace NMib::NProcess::NPlatform
 								fp_OnOutputBinary(_OutputType, fg_Move(Output));
 							}
 							else
-							{
-								NStr::CStr Temp;
-								Temp.f_AddStr((ch8 const *)Buffer, ReadBytes);
-								fp_OnOutput(_OutputType, Temp);
-							}
+								fp_OnOutput(_OutputType, NStr::CStr(NStr::CAllowNUL(), (ch8 const *)Buffer, ReadBytes));
 						}
 					}
 				}

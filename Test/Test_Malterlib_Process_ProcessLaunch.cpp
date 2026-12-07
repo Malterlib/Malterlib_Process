@@ -124,6 +124,9 @@ namespace
 		void f_TestBinaryOutput();
 
 		template <EProxyType tf_ProxyType>
+		void f_TestTextOutputStartingWithNUL();
+
+		template <EProxyType tf_ProxyType>
 		void f_TestWebLaunch();
 
 		template <EProxyType tf_ProxyType>
@@ -1621,6 +1624,80 @@ namespace
 	}
 
 	template <EProxyType tf_ProxyType>
+	void CProcessLaunch_Tests::f_TestTextOutputStartingWithNUL()
+	{
+		DMibTestSuite("Text Output Starting With NUL")
+		{
+			// Each output is one write, so the pipe read of it starts with the NUL
+			static constexpr ch8 c_StdOut[] = "\0out\0after NUL\n";
+			static constexpr ch8 c_StdErr[] = "\0err";
+			NMib::NContainer::CIOByteVector ExpectedStdOut;
+			ExpectedStdOut.f_Insert((uint8 const *)c_StdOut, sizeof(c_StdOut) - 1);
+			NMib::NContainer::CIOByteVector ExpectedStdErr;
+			ExpectedStdErr.f_Insert((uint8 const *)c_StdErr, sizeof(c_StdErr) - 1);
+
+			if (fg_TestReportFlags() & ETestReportFlag_ProcessRecursive)
+			{
+				NMib::NSys::fg_ConsoleOutputBinary(ExpectedStdOut);
+				NMib::NSys::fg_ConsoleErrorOutputBinary(ExpectedStdErr);
+				NMib::NTest::fg_TestSetReturnValue(m_ExitCode.f_Get());
+				return;
+			}
+
+			TCAtomic<EExitResult> Exited = EExitResult_None;
+			TCAtomic<uint32> ExitCode = 66;
+			NMib::NContainer::CIOByteVector StdOut;
+			NMib::NContainer::CIOByteVector StdErr;
+			NMib::NProcess::CProcessLaunchParams Params = f_GetLaunchParams(fg_TestGetCurrentPath(), "");
+			Params.m_Parameters = fs_GetTestPath(fg_TestGetCurrentPath(), "", "Null");
+
+			Params.m_bThreaded = true;
+			NMib::NThread::CMutual Lock;
+			Params.m_fOnStateChange = [&](NMib::NProcess::CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)
+				{
+					DMibLock(Lock);
+					switch (_State.f_GetTypeID())
+					{
+					case NMib::NProcess::EProcessLaunchState_Launched: break;
+					case NMib::NProcess::EProcessLaunchState_Exited:
+						{
+							ExitCode = _State.f_Get<NMib::NProcess::EProcessLaunchState_Exited>();
+							Exited = EExitResult_Exited;
+						}
+						break;
+					case NMib::NProcess::EProcessLaunchState_LaunchFailed:
+						{
+							Exited = EExitResult_NotLaunched;
+							DMibConErrOut("Error: {}\r\n", _State.f_Get<NMib::NProcess::EProcessLaunchState_LaunchFailed>());
+						}
+						break;
+					}
+				}
+			;
+
+			Params.m_fOnOutput = [&](NMib::NProcess::EProcessLaunchOutputType _OutputType, NMib::NStr::CStr const &_Output)
+				{
+					DMibLock(Lock);
+					if (_OutputType == NMib::NProcess::EProcessLaunchOutputType_StdOut)
+						StdOut.f_Insert((uint8 const *)_Output.f_GetStr(), _Output.f_GetLen());
+					else if (_OutputType == NMib::NProcess::EProcessLaunchOutputType_StdErr)
+						StdErr.f_Insert((uint8 const *)_Output.f_GetStr(), _Output.f_GetLen());
+				}
+			;
+
+			{
+				auto pLauncher = f_CreateLaunch<tf_ProxyType != EProxyType_None>(Params, NMib::NProcess::EProcessLaunchCloseFlag_BlockOnExit);
+			}
+
+			DMibLock(Lock);
+			DMibTest(DMibExpr(Exited.f_Load()) == DMibExpr(EExitResult_Exited));
+			DMibExpect(StdOut, ==, ExpectedStdOut);
+			DMibExpect(StdErr, ==, ExpectedStdErr);
+			DMibExpect(ExitCode.f_Load(), ==, m_ExitCode.f_Get());
+		};
+	}
+
+	template <EProxyType tf_ProxyType>
 	void CProcessLaunch_Tests::f_TestWebLaunch()
 	{
 		DMibTestSuite("WebLaunch")
@@ -2205,6 +2282,7 @@ namespace
 #endif
 			f_TestStdOut<tf_ProxyType>();
 			f_TestBinaryOutput<tf_ProxyType>();
+			f_TestTextOutputStartingWithNUL<tf_ProxyType>();
 			f_TestSimpleURLLaunch<tf_ProxyType>();
 
 			if (tf_ProxyType != EProxyType_None)
