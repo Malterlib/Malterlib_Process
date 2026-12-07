@@ -446,7 +446,7 @@ namespace NMib::NProcess
 						// The launched process isn't trusted to end its lines, so a line that never ends must not grow the buffer without bound.
 						// A line longer than the limit is passed on as finished, in pieces that line based consumers see as lines of their own, and
 						// standard processes don't write such lines. An incomplete UTF-8 character stays for the next read.
-						// Whole line output is text: a NUL byte ends it in the pipe readers, in this buffer and in the consumers of the output.
+						// Whole line output is text: a NUL byte ends it in this buffer and in the consumers of the output.
 						nFinishedChars = OutputBuffer.f_GetLen() - fs_IncompleteUTF8SuffixLength(OutputBuffer);
 					}
 					else if (!nFinishedChars)
@@ -466,8 +466,6 @@ namespace NMib::NProcess
 				if (!ThisActor)
 					return; // Already deleted
 
-				// Nothing bounds the output queued here when the filter, logging or callbacks are slower than the process writes: the
-				// pipe is read without waiting for them, for every read as well as for the pieces of a long line
 				NConcurrency::g_Dispatch(ThisActor) / [pThis = m_pThis, _OutputType, Output = fg_Move(Output), ToLog = m_ToLog, LogName = m_LogName]() mutable
 					{
 						auto &Internal = *pThis->mp_pInternal;
