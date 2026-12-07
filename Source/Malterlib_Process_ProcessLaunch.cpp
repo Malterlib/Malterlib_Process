@@ -4,6 +4,99 @@
 #include <Mib/Core/Core>
 
 #include "Malterlib_Process_ProcessLaunch.h"
+#include "Malterlib_Process_ProcessLaunchUnhandledOutput.h"
+
+namespace NMib::NProcess::NPrivate
+{
+	CUnhandledOutput::CUnhandledOutput(umint _MaxBytes)
+		: mp_MaxBytes(_MaxBytes)
+	{
+	}
+
+	bool CUnhandledOutput::f_IsPaused() const
+	{
+		DMibLock(mp_Lock);
+		return mp_bPaused && mp_nInputWrites == 0;
+	}
+
+	void CUnhandledOutput::fp_BeginInputWrite()
+	{
+		DMibLock(mp_Lock);
+		if (mp_nInputWrites++ == 0 && mp_bPaused && mp_fOnResume)
+			mp_fOnResume();
+	}
+
+	void CUnhandledOutput::fp_EndInputWrite()
+	{
+		DMibLock(mp_Lock);
+		--mp_nInputWrites;
+	}
+
+	// The launch sets the function that wakes its reading while it reads, and clears it before it is done. The function runs under the lock, so it
+	// must not block.
+	void CUnhandledOutput::f_SetOnResume(NFunction::TCFunctionMovable<void ()> &&_fOnResume)
+	{
+		DMibLock(mp_Lock);
+		mp_fOnResume = fg_Move(_fOnResume);
+	}
+
+	void CUnhandledOutput::fp_Add(umint _nBytes)
+	{
+		DMibLock(mp_Lock);
+		mp_nBytes += _nBytes;
+		if (mp_nBytes > mp_MaxBytes)
+			mp_bPaused = true;
+	}
+
+	void CUnhandledOutput::fp_Remove(umint _nBytes)
+	{
+		DMibLock(mp_Lock);
+		mp_nBytes -= _nBytes;
+		if (!mp_bPaused || mp_nBytes > mp_MaxBytes / 2)
+			return;
+
+		mp_bPaused = false;
+		if (mp_fOnResume)
+			mp_fOnResume();
+	}
+
+	CUnhandledOutput::CBytes::CBytes(NStorage::TCSharedPointer<CUnhandledOutput> const &_pUnhandledOutput, umint _nBytes)
+		: mp_pUnhandledOutput(_pUnhandledOutput)
+		, mp_nBytes(_nBytes)
+	{
+		mp_pUnhandledOutput->fp_Add(mp_nBytes);
+	}
+
+	CUnhandledOutput::CBytes::~CBytes()
+	{
+		f_Handled();
+	}
+
+	// A dispatcher can keep a call after it has run, so the output of a dispatched call counts only until the call returns. The call and the
+	// destruction of the last reference don't overlap, so only one of them ends the count.
+	void CUnhandledOutput::CBytes::f_Handled()
+	{
+		umint nBytes = fg_Exchange(mp_nBytes, 0);
+		if (nBytes)
+			mp_pUnhandledOutput->fp_Remove(nBytes);
+	}
+
+	// A stdin write waits until the process reads its stdin, which the process can do only after it has written more output, and with
+	// m_fDispatcher the thread that writes can be the one that handles the output. So that launch reads without pausing while a write is in
+	// progress.
+	CUnhandledOutput::CInputWrite::CInputWrite(NStorage::TCSharedPointer<CUnhandledOutput> const &_pUnhandledOutput)
+		: mp_pUnhandledOutput(_pUnhandledOutput)
+	{
+		if (mp_pUnhandledOutput)
+			mp_pUnhandledOutput->fp_BeginInputWrite();
+	}
+
+	CUnhandledOutput::CInputWrite::~CInputWrite()
+	{
+		if (mp_pUnhandledOutput)
+			mp_pUnhandledOutput->fp_EndInputWrite();
+	}
+}
 
 namespace NMib::NProcess
 {
@@ -55,16 +148,38 @@ namespace NMib::NProcess
 
 	CProcessLaunch::CProcessLaunch(CProcessLaunch &&_Other)
 		: mp_pProcessLaunch(_Other.mp_pProcessLaunch)
+		, mp_pUnhandledOutput(fg_Move(_Other.mp_pUnhandledOutput))
 		, mp_DestructFlags(_Other.mp_DestructFlags)
 	{
 		_Other.mp_pProcessLaunch = nullptr;
 	}
 
 	CProcessLaunch::CProcessLaunch(CProcessLaunchParams const &_Params, EProcessLaunchCloseFlag _DestructFlags)
+		: CProcessLaunch(_Params, _DestructFlags, nullptr)
+	{
+	}
+
+	// Without m_fDispatcher the callbacks have handled the output by the time the launch reads more, unless _pUnhandledOutput counts it until the
+	// consumer has handled it. The stdin writes of CProcessLaunchActor, which passes _pUnhandledOutput, run on a blocking actor and its output is
+	// handled by callbacks on actors, which never wait synchronously for the write, so its output stays bounded while a write waits. A process
+	// that doesn't read its stdin while it writes output can't make the output grow then.
+	CProcessLaunch::CProcessLaunch
+		(
+			CProcessLaunchParams const &_Params
+			, EProcessLaunchCloseFlag _DestructFlags
+			, NStorage::TCSharedPointer<NPrivate::CUnhandledOutput> const &_pUnhandledOutput
+		)
 		: mp_pProcessLaunch(nullptr)
 		, mp_DestructFlags(_DestructFlags & ~EProcessLaunchCloseFlag_CloseInProgress)
 	{
-		mp_pProcessLaunch = NPlatform::fg_ProcessLaunch_Open(_Params);
+		NStorage::TCSharedPointer<NPrivate::CUnhandledOutput> pUnhandledOutput = _pUnhandledOutput;
+		if (!pUnhandledOutput && _Params.m_fDispatcher)
+		{
+			pUnhandledOutput = fg_Construct(_Params.m_MaxUnhandledOutputBytes);
+			mp_pUnhandledOutput = pUnhandledOutput;
+		}
+
+		mp_pProcessLaunch = NPlatform::fg_ProcessLaunch_Open(_Params, fg_Move(pUnhandledOutput));
 		if (_Params.m_bThreaded)
 			NPlatform::fg_ProcessLaunch_Start(mp_pProcessLaunch, _DestructFlags);
 	}
@@ -298,6 +413,7 @@ namespace NMib::NProcess
 	NStr::CStr CProcessLaunch::fp_SendStdIn(NMib::NStr::CStrIO const &_Data) const
 	{
 		fp_CheckOpen();
+		NPrivate::CUnhandledOutput::CInputWrite InputWrite(mp_pUnhandledOutput);
 		return NPlatform::fg_ProcessLaunch_SendStdIn(mp_pProcessLaunch, _Data);
 	}
 
@@ -317,6 +433,7 @@ namespace NMib::NProcess
 	NStr::CStr CProcessLaunch::fp_SendStdInBinary(NContainer::CIOByteVector const &_Data) const
 	{
 		fp_CheckOpen();
+		NPrivate::CUnhandledOutput::CInputWrite InputWrite(mp_pUnhandledOutput);
 		return NPlatform::fg_ProcessLaunch_SendStdInBinary(mp_pProcessLaunch, _Data);
 	}
 
@@ -340,6 +457,14 @@ namespace NMib::NProcess
 	{
 		NPlatform::fg_ProcessLaunch_StopGroup(mp_pProcessLaunch);
 	}
+
+#ifndef DPlatformFamily_Windows
+	void CProcessLaunch::f_Signal(int32 _Signal) const
+	{
+		fp_CheckOpen();
+		NPlatform::fg_ProcessLaunch_Signal(mp_pProcessLaunch, _Signal);
+	}
+#endif
 
 	void CProcessLaunch::f_TerminateProcessTree() const
 	{

@@ -5,6 +5,7 @@
 
 #include <Mib/Core/Core>
 #include "Malterlib_Process_Platform.h"
+#include "Malterlib_Process_ProcessLaunchUnhandledOutput.h"
 
 #include <Mib/Storage/Variant>
 
@@ -216,6 +217,16 @@ namespace NMib::NProcess
 		// Stdout and stderr as read, in place of m_fOnOutput, which still gets the other output. Proxies carry output as text
 		NFunction::TCFunction<void (EProcessLaunchOutputType _OutputType, NContainer::CIOByteVector const &_Output)> m_fOnOutputBinary;
 		NFunction::TCFunction<void (NFunction::TCFunction<void ()> const &_fFunctor)> m_fDispatcher;
+		// The launch stops reading stdout and stderr while more output than this waits to be handled, and reads again once half of it is handled: in
+		// m_fDispatcher until its call has returned, and in CProcessLaunchActor until its callbacks have completed. With m_fDispatcher it reads
+		// without stopping while a stdin write through the launch is in progress, as the process can read its stdin only after it has written more.
+		umint m_MaxUnhandledOutputBytes = 4 * 1024 * 1024;
+		// Called on the launch thread each time it stops reading stdout and stderr because of m_MaxUnhandledOutputBytes. It isn't dispatched, so it
+		// must not block. Proxied launches don't call it.
+		NFunction::TCFunction<void ()> m_fOnOutputPaused;
+		// While the output is paused, a POSIX launch checks this often, in seconds, whether its process has exited, as the end of a pipe that holds
+		// output doesn't wake it
+		fp64 m_PausedOutputExitCheckInterval = 1.0;
 	};
 
 	struct CProcessLaunch
@@ -237,6 +248,9 @@ namespace NMib::NProcess
 		umint f_GetProcessID() const;
 		void f_StopProcess() const; // Soft termination
 		void f_StopProcessGroup() const;
+#ifndef DPlatformFamily_Windows
+		void f_Signal(int32 _Signal) const;
+#endif
 		void f_TerminateProcessTree() const; // Kills the process and its descendants and leaves the launch open
 
 		CProcessStatistics f_GetExecutionStatistics() const;
@@ -312,6 +326,7 @@ namespace NMib::NProcess
 	private:
 		friend struct CProcessLaunchActor;
 
+		CProcessLaunch(CProcessLaunchParams const &_Params, EProcessLaunchCloseFlag _DestructFlags, NStorage::TCSharedPointer<NPrivate::CUnhandledOutput> const &_pUnhandledOutput);
 		CProcessLaunch(CProcessLaunch const &_Other) = delete;
 		CProcessLaunch &operator = (CProcessLaunch const &_Other) = delete;
 
@@ -320,6 +335,7 @@ namespace NMib::NProcess
 		NStr::CStr fp_SendStdInBinary(NContainer::CIOByteVector const &_Data) const;
 
 		void *mp_pProcessLaunch;
+		NStorage::TCSharedPointer<NPrivate::CUnhandledOutput> mp_pUnhandledOutput; // With m_fDispatcher, the stdin writes keep the output from pausing while they wait
 		EProcessLaunchCloseFlag mp_DestructFlags;
 	};
 }

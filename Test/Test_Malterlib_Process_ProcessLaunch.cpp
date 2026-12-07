@@ -158,7 +158,13 @@ namespace
 		template <EProxyType tf_ProxyType>
 		void f_TestTextOutputStartingWithNUL();
 
+		template <EProxyType tf_ProxyType>
+		void f_TestOutputBeforeStdIn();
+
 		void f_TestInterruptedStdInWrite();
+
+		template <EProxyType tf_ProxyType>
+		void f_TestCloseDuringStartup();
 
 		template <EProxyType tf_ProxyType>
 		void f_TestWebLaunch();
@@ -1731,6 +1737,126 @@ namespace
 		};
 	}
 
+	template <EProxyType tf_ProxyType>
+	void CProcessLaunch_Tests::f_TestOutputBeforeStdIn()
+	{
+		DMibTestSuite("Output Before StdIn")
+		{
+			// The process writes several MiB before it reads its stdin, and is sent more stdin than its pipe holds, so the proxy waits in the stdin
+			// write while the output comes
+			constexpr umint c_nChunkBytes = 64 * 1024;
+			constexpr umint c_nOutputBytes = 512 * c_nChunkBytes;
+			constexpr umint c_nInputBytes = 16 * c_nChunkBytes;
+
+			NMib::NStr::CStr Chunk;
+			for (umint iByte = 0; iByte < c_nChunkBytes; ++iByte)
+				Chunk += "x";
+
+			if (fg_TestReportFlags() & ETestReportFlag_ProcessRecursive)
+			{
+				for (umint nWritten = 0; nWritten < c_nOutputBytes; nWritten += c_nChunkBytes)
+					DMibConOutRaw(Chunk);
+
+				NMib::NThread::CMutual Lock;
+				umint nInput = 0;
+				NMib::NThread::CEvent InputEvent;
+
+				NMib::NProcess::CStdInReaderParams Params = NMib::NProcess::CStdInReaderParams::fs_Create
+					(
+						[&](NMib::NProcess::EStdInReaderOutputType _Type, NMib::NStr::CStr const &_Input)
+						{
+							DMibLock(Lock);
+							nInput += _Input.f_GetLen();
+							if (nInput >= c_nInputBytes)
+								InputEvent.f_SetSignaled();
+						}
+					)
+				;
+
+				NMib::NProcess::CStdInReader Reader(NMib::fg_Move(Params));
+
+				if (InputEvent.f_WaitTimeout(60.0))
+					NMib::NTest::fg_TestSetReturnValue(99);
+				else
+					NMib::NTest::fg_TestSetReturnValue(m_ExitCode.f_Get());
+
+				return;
+			}
+
+			// The callbacks can come after a failed check has ended the test
+			struct CState
+			{
+				NMib::NThread::CMutual m_Lock;
+				NMib::NThread::CEvent m_ExitedEvent;
+				typename TCGetProxiedType<tf_ProxyType>::CType *m_pLauncher = nullptr;
+				NMib::NStr::CStr m_Input;
+				umint m_nOutput = 0;
+				uint32 m_ExitCode = 66;
+			};
+
+			NMib::NStorage::TCSharedPointer<CState> pState = NMib::fg_Construct();
+			for (umint nInput = 0; nInput < c_nInputBytes; nInput += c_nChunkBytes)
+				pState->m_Input += Chunk;
+
+			NMib::NProcess::CProcessLaunchParams Params = f_GetLaunchParams(fg_TestGetCurrentPath(), "");
+			Params.m_Parameters = fs_GetTestPath(fg_TestGetCurrentPath(), "", "Null");
+			Params.m_bThreaded = true;
+			Params.m_fOnStateChange = [pState](NMib::NProcess::CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)
+				{
+					DMibLock(pState->m_Lock);
+					switch (_State.f_GetTypeID())
+					{
+					case NMib::NProcess::EProcessLaunchState_Launched:
+						{
+							if (pState->m_pLauncher)
+								pState->m_pLauncher->f_SendStdIn(pState->m_Input);
+						}
+						break;
+					case NMib::NProcess::EProcessLaunchState_Exited:
+						{
+							pState->m_ExitCode = _State.f_Get<NMib::NProcess::EProcessLaunchState_Exited>();
+							pState->m_ExitedEvent.f_SetSignaled();
+						}
+						break;
+					case NMib::NProcess::EProcessLaunchState_LaunchFailed:
+						{
+							DMibConErrOut("Error: {}\r\n", _State.f_Get<NMib::NProcess::EProcessLaunchState_LaunchFailed>());
+							pState->m_ExitedEvent.f_SetSignaled();
+						}
+						break;
+					}
+				}
+			;
+
+			Params.m_fOnOutput = [pState](NMib::NProcess::EProcessLaunchOutputType _OutputType, NMib::NStr::CStr const &_Output)
+				{
+					DMibLock(pState->m_Lock);
+					if (_OutputType == NMib::NProcess::EProcessLaunchOutputType_StdOut)
+						pState->m_nOutput += _Output.f_GetLen();
+				}
+			;
+
+			{
+				NMib::NStorage::TCUniquePointer<typename TCGetProxiedType<tf_ProxyType>::CType> pLaunch;
+				{
+					DMibLock(pState->m_Lock);
+					pLaunch = f_CreateLaunch<tf_ProxyType != EProxyType_None>(Params, NMib::NProcess::EProcessLaunchCloseFlag_TerminateProcessTree);
+					pState->m_pLauncher = pLaunch.f_Get();
+				}
+
+				bool bTimedOut = pState->m_ExitedEvent.f_WaitTimeout(60.0);
+
+				DMibLock(pState->m_Lock);
+				pState->m_pLauncher = nullptr;
+				DMibExpectFalse(bTimedOut);
+			}
+
+			DMibLock(pState->m_Lock);
+			DMibExpect(pState->m_nOutput, ==, c_nOutputBytes);
+			DMibExpect(pState->m_ExitCode, ==, m_ExitCode.f_Get());
+		};
+	}
+
 	void CProcessLaunch_Tests::f_TestInterruptedStdInWrite()
 	{
 		DMibTestSuite("Interrupted StdIn Write")
@@ -1966,6 +2092,105 @@ namespace
 			DMibExpect(pState->m_Errors, ==, "");
 			DMibExpect(pState->m_StdOut, ==, ExpectedStdOut);
 			DMibExpect(pState->m_ExitCode, ==, m_ExitCode.f_Get());
+		};
+	}
+
+	template <EProxyType tf_ProxyType>
+	void CProcessLaunch_Tests::f_TestCloseDuringStartup()
+	{
+		DMibTestSuite("Close During Startup")
+		{
+			using namespace NMib::NStr;
+
+			// The process outlasts the test unless the close that is sent right after the launch, while the proxy starts the launch, terminates it
+			constexpr fp64 c_ProcessTime = 60.0;
+
+			if (fg_TestReportFlags() & ETestReportFlag_ProcessRecursive)
+			{
+				NMib::NThread::CEvent NeverSignaled;
+				NeverSignaled.f_WaitTimeout(c_ProcessTime);
+				return;
+			}
+
+			// The callbacks can come after a failed check has ended the test
+			struct CState
+			{
+				NMib::NThread::CMutual m_Lock;
+				NMib::NThread::CEvent m_ExitedEvent;
+				bool m_bExited = false;
+				NMib::NStr::CStr m_LaunchError;
+				NMib::NStr::CStr m_StopErrors;
+			};
+
+			NMib::NStr::CStr TestPath = fg_TestGetCurrentPath();
+
+			// A stop before the close can reach the proxy before the launch has started its process, which the stop then waits for
+			for (umint iCase = 0; iCase < 2; ++iCase)
+			{
+				bool bStop = iCase == 1;
+				DMibTestPath(bStop ? "Stop and close" : "Close");
+
+				// The proxy can get the close before or after it has started handling the launch, so the launch is repeated
+				for (umint iLaunch = 0; iLaunch < 10; ++iLaunch)
+				{
+					DMibTestPath("{}"_f << iLaunch);
+
+					NMib::NStorage::TCSharedPointer<CState> pState = NMib::fg_Construct();
+
+					NMib::NProcess::CProcessLaunchParams Params = f_GetLaunchParams(TestPath, "");
+					Params.m_Parameters = fs_GetTestPath(TestPath, "", "Null");
+					Params.m_bThreaded = true;
+					Params.m_bCreateNewProcessGroup = bStop; // Windows stops only processes with a process group of their own
+					Params.m_fOnStateChange = [pState](NMib::NProcess::CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)
+						{
+							DMibLock(pState->m_Lock);
+							if (_State.f_GetTypeID() == NMib::NProcess::EProcessLaunchState_Exited)
+							{
+								pState->m_bExited = true;
+								pState->m_ExitedEvent.f_SetSignaled();
+							}
+							else if (_State.f_GetTypeID() == NMib::NProcess::EProcessLaunchState_LaunchFailed)
+							{
+								pState->m_LaunchError = _State.f_Get<NMib::NProcess::EProcessLaunchState_LaunchFailed>();
+								pState->m_ExitedEvent.f_SetSignaled();
+							}
+						}
+					;
+					Params.m_fOnOutput = [pState](NMib::NProcess::EProcessLaunchOutputType _OutputType, NMib::NStr::CStr const &_Output)
+						{
+							// The proxy reports a request that failed as general error output that starts with "error: "
+							DMibLock(pState->m_Lock);
+							if (_OutputType == NMib::NProcess::EProcessLaunchOutputType_GeneralError && _Output.f_StartsWith("error: "))
+								pState->m_StopErrors += _Output;
+						}
+					;
+
+					NMib::NTime::CStopwatch Stopwatch(true);
+					{
+						auto pLaunch = f_CreateLaunch<true>(Params, NMib::NProcess::EProcessLaunchCloseFlag_TerminateProcessTree);
+						if (bStop)
+						{
+							pLaunch->m_pLaunch->f_StopProcess();
+
+							// The close terminates the process, so the stop alone has to end it first
+							DMibExpectFalse(pState->m_ExitedEvent.f_WaitTimeout(c_ProcessTime / 2));
+						}
+						pLaunch->f_Close(NMib::NProcess::EProcessLaunchCloseFlag_TerminateProcess | NMib::NProcess::EProcessLaunchCloseFlag_BlockOnExit);
+					}
+					fp64 CloseTime = Stopwatch.f_GetTime();
+
+					{
+						DMibLock(pState->m_Lock);
+						DMibExpect(pState->m_LaunchError, ==, "");
+						DMibExpect(pState->m_StopErrors, ==, "");
+						DMibExpectTrue(pState->m_bExited);
+					}
+
+					DMibExpect(CloseTime, <, c_ProcessTime / 2);
+					if (CloseTime >= c_ProcessTime / 2)
+						break;
+				}
+			}
 		};
 	}
 
@@ -2555,7 +2780,12 @@ namespace
 			f_TestStdOut<tf_ProxyType>();
 			f_TestBinaryOutput<tf_ProxyType>();
 			f_TestTextOutputStartingWithNUL<tf_ProxyType>();
-			if (tf_ProxyType == EProxyType_None)
+			if (tf_ProxyType != EProxyType_None)
+			{
+				f_TestOutputBeforeStdIn<tf_ProxyType>();
+				f_TestCloseDuringStartup<tf_ProxyType>();
+			}
+			else
 				f_TestInterruptedStdInWrite();
 			f_TestSimpleURLLaunch<tf_ProxyType>();
 
