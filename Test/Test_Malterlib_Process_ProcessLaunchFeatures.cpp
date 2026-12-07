@@ -9,6 +9,7 @@
 #include <Mib/Cryptography/RandomID>
 #include <Mib/Time/Stopwatch>
 #include <Mib/Process/ProcessLaunchActor>
+#include <Mib/Process/StdInActor>
 #include <Mib/Concurrency/AsyncDestroy>
 #include <Mib/Stream/Streams/Vector>
 
@@ -343,17 +344,16 @@ namespace
 				for (umint iByte = c_nLineCharacterBytes; iByte < CProcessLaunchActor::mc_MaxUnfinishedLineLength; iByte += c_nLineCharacterBytes)
 					LimitCharacters += c_pLineCharacter;
 
-				CStr AcknowledgeDirectory = fg_GetSys()->f_GetEnvironmentVariable("MibTestUnfinishedLineAcknowledgeDirectory");
+				NConcurrency::TCActor<CStdInActor> StdInActor = fg_Construct();
+				auto DestroyStdInActor = co_await NConcurrency::fg_AsyncDestroy(StdInActor);
 
 				DMibConOutRaw(LimitCharacters + c_pLineCharacter);
 				for (umint nSplitBytes = 1; nSplitBytes <= c_nSplitCharacters; ++nSplitBytes)
 				{
 					DMibConOutRaw(CStr(c_pLineCharacter, nSplitBytes));
 
-					CStr AcknowledgeFile = AcknowledgeDirectory / ("{}"_f << nSplitBytes);
-					CStopwatch Stopwatch(true);
-					while (!CFile::fs_FileExists(AcknowledgeFile) && Stopwatch.f_GetTime() < 50.0)
-						co_await NConcurrency::fg_Timeout(0.01);
+					// The test sends a line on stdin for each output with line characters that it receives
+					co_await StdInActor(&CStdInActor::f_ReadLine).f_Timeout(50.0, "Timed out waiting for the test to receive the output");
 
 					DMibConOutRaw(CStr(c_pLineCharacter + nSplitBytes, c_nLineCharacterBytes - nSplitBytes) + LimitCharacters);
 				}
@@ -364,27 +364,20 @@ namespace
 			TCVector<CStr> RecursiveLaunchParams = {"--test", fg_TestGetCurrentPath(), "--process-recursive", "--logger", "Null"};
 			RecursiveLaunchParams.f_Insert(fs_GetTestGroups());
 
-			// The suite lock keeps concurrent runs of this suite in one deployment apart, so the directory belongs to this run.
-			CStr AcknowledgeDirectory = CFile::fs_GetProgramDirectory() / "TestProcess_UnfinishedLineBound";
-			if (CFile::fs_FileExists(AcknowledgeDirectory, EFileAttrib_Directory))
-				CFile::fs_DeleteDirectoryRecursive(AcknowledgeDirectory, true);
-			CFile::fs_CreateDirectory(AcknowledgeDirectory);
-			fg_TestAddCleanupPath(AcknowledgeDirectory);
-
 			NConcurrency::TCActor<CProcessLaunchActor> LaunchActor = fg_Construct();
 			auto DestroyLaunchActor = co_await NConcurrency::fg_AsyncDestroy(LaunchActor);
 
 			CProcessLaunchActor::CLaunch Launch(CProcessLaunchParams::fs_LaunchExecutable(CFile::fs_GetProgramPath(), RecursiveLaunchParams, CFile::fs_GetCurrentDirectory(), nullptr));
-			Launch.m_Params.m_Environment["MibTestUnfinishedLineAcknowledgeDirectory"] = AcknowledgeDirectory;
 
 			struct CReceivedOutput
 			{
 				TCVector<umint> m_LineBytesPerOutput;
 				umint m_nInvalidUTF8Outputs = 0;
+				NConcurrency::TCFutureVector<void> m_Acknowledgements;
 			};
 
 			NStorage::TCSharedPointer<CReceivedOutput> pReceived = fg_Construct();
-			Launch.m_Params.m_fOnOutput = [pReceived, AcknowledgeDirectory](EProcessLaunchOutputType _OutputType, CStr const &_Output)
+			Launch.m_Params.m_fOnOutput = [pReceived, LaunchActorWeak = LaunchActor.f_Weak()](EProcessLaunchOutputType _OutputType, CStr const &_Output)
 				{
 					if (_OutputType != EProcessLaunchOutputType_StdOut)
 						return;
@@ -405,7 +398,8 @@ namespace
 
 					// Until the exit, the launch passes on line characters only when it has read past the limit
 					pReceived->m_LineBytesPerOutput.f_Insert(nLineBytes);
-					CFile::fs_WriteStringToFile(AcknowledgeDirectory / ("{}"_f << pReceived->m_LineBytesPerOutput.f_GetLen()), "", false);
+					if (auto LaunchActor = LaunchActorWeak.f_Lock())
+						LaunchActor(&CProcessLaunchActor::f_SendStdIn, CStrIO("\n")) > pReceived->m_Acknowledgements;
 				}
 			;
 
@@ -421,6 +415,7 @@ namespace
 
 			uint32 ExitCode = co_await fg_Move(ExitedPromise.m_Future).f_Timeout(60.0, "Timed out waiting for the exit");
 			DMibExpect(ExitCode, ==, 0);
+			co_await NConcurrency::fg_AllDone(pReceived->m_Acknowledgements);
 
 			// The launch actor passes on the output it flushes at the exit before it passes on the exit
 			umint nTotalLineBytes = 0;
