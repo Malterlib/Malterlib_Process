@@ -15,6 +15,7 @@
 #include <Mib/Process/Platform>
 #include "Malterlib_Process_Platform_Windows_Launch.h"
 #include "Malterlib_Process_Platform_Windows.h"
+#include "../Malterlib_Process_ProcessLaunchUnhandledOutput.h"
 
 #include <Tlhelp32.h>
 #include <wtsapi32.h>
@@ -342,7 +343,7 @@ namespace NMib::NProcess::NPlatform
 			NStr::CStr f_GetThreadName() override;
 			aint f_Main() override;
 
-			bool f_Open(NMib::NProcess::CProcessLaunchParams const &_Options);
+			bool f_Open(NMib::NProcess::CProcessLaunchParams const &_Options, NStorage::TCSharedPointer<NPrivate::CUnhandledOutput> &&_pUnhandledOutput);
 			bool f_StartRedirector(EProcessLaunchCloseFlag _Flags);
 			void f_Close(NMib::NProcess::EProcessLaunchCloseFlag _Flags);
 			void f_Cancel();
@@ -351,8 +352,9 @@ namespace NMib::NProcess::NPlatform
 			NStr::CStr f_SendText(NStr::CStrIO const &_Data);
 			void f_CloseStdIn();
 			NStr::CStr f_SendBinary(NContainer::CIOByteVector const &_Data);
-			void f_StopProcess();
+			void f_StopProcess(bool _bGroup);
 			void f_TerminateTree(NStr::CStr &o_Log);
+			void f_ReadTerminatedTreeOutput();
 			umint f_GetID() const;
 			NMib::NProcess::CProcessStatistics f_GetOverallExecutionStatistics();
 			NMib::NProcess::CProcessStatistics f_GetOverallMemoryStatistics();
@@ -369,7 +371,8 @@ namespace NMib::NProcess::NPlatform
 			static void WINAPI fsp_StdErrReadFinished(DWORD _ErrorCode, DWORD _nBytesTransferred, LPOVERLAPPED _pOverlapped);
 			static void WINAPI fsp_WakeLaunchThread(ULONG_PTR _Parameter);
 
-			HANDLE mp_pEvent; // Win32 auto-reset event; waited together with the process handle
+			HANDLE mp_pEvent;             // Win32 auto-reset event; waited together with the process handle
+			HANDLE mp_pOutputResumeEvent; // This auto-reset event wakes the launch thread when reads can resume.
 
 			NTime::CStopwatch mp_TimeSinceStart;
 
@@ -400,18 +403,28 @@ namespace NMib::NProcess::NPlatform
 			bool fp_DoStart(NStr::CStr &_Errors);
 
 			void fp_OnLaunched(NMib::NStr::CStr const &_Error, void *_pProcess, bool _bSuccess);
+			void fp_StopStartedProcess(bool _bGroup);
 			void fp_OnOutput(NMib::NProcess::EProcessLaunchOutputType _OutputType, NMib::NStr::CStr const &_Output);
 			void fp_OnStdOutput(NMib::NProcess::EProcessLaunchOutputType _OutputType, uint8 const *_pData, umint _Size);
 			void fp_OnExit(uint32 _ExitCode);
+			bool fp_HasExited();
+			bool fp_IsOutputPaused();
+			bool fp_ShouldPauseOutput();
+			void fp_ReadPipeOutputWithoutPausing(umint _nExtraBytes);
+			auto fp_CountUnhandled(umint _nBytes) -> NStorage::TCSharedPointer<NPrivate::CUnhandledOutput::CBytes>;
+			void fp_ResumePausedReads();
+			static umint fsp_PipeOutputBytes(HANDLE _pPipe);
+			static bool fsp_PipeHasOutput(HANDLE _pPipe);
 			virtual bool f_DestroyThread() override;
 
 			NThread::CMutual mp_PipeLock;
 			NThread::CMutual mp_ChildProcessLock; // Closing mp_pChildProcess; f_TerminateTree cannot wait for mp_PipeLock, which a blocked stdin write holds
 
-			HANDLE mp_pStdinWrite; // write end of child's stdin pipe
-			HANDLE mp_pStdoutRead; // read end of child's stdout pipe
-			HANDLE mp_pStderrRead; // read end of child's stderr pipe
+			HANDLE mp_pStdinWrite;                // write end of child's stdin pipe
+			HANDLE mp_pStdoutRead;                // read end of child's stdout pipe
+			HANDLE mp_pStderrRead;                // read end of child's stderr pipe
 			HANDLE mp_pChildProcess;
+			bool mp_bClosedProcessExited = false; // mp_ChildProcessLock protects the record of whether the process had exited when the handle closed.
 
 			HANDLE mp_pSandboxJob;
 			HANDLE mp_pProcessGroupJob; // Holds the processes of a launch with its own process group, also after the launched process has exited
@@ -422,6 +435,7 @@ namespace NMib::NProcess::NPlatform
 			NContainer::CByteVector mp_StdErrReadBuffer;
 
 			NMib::NProcess::CProcessLaunchParams mp_LastLaunchOptions;
+			NStorage::TCSharedPointer<NPrivate::CUnhandledOutput> mp_pUnhandledOutput; // Callbacks may outlive the launch thread and share this counter.
 
 			NContainer::TCVector<COnScopeExitShared> mp_CleanupLoadedProfiles;
 
@@ -429,7 +443,23 @@ namespace NMib::NProcess::NPlatform
 			NThread::CMutual mp_NeedTerminationLock;
 			NMib::NProcess::EProcessLaunchCloseFlag mp_NeedTermination;
 			bool mp_bNeedWait;
+			bool mp_bStartFinished = false;          // mp_NeedTerminationLock protects this flag and the pending stop flags.
+			bool mp_bStopPending = false;
+			bool mp_bStopPendingGroup = false;       // A group stop covers any pending individual stop.
+			bool mp_bClosed = false;
+			bool mp_bOutputWithoutPausing = false;
+			bool mp_bTreeTerminated = false;         // The launch thread still needs to measure the bytes left in the pipes.
+			umint mp_nOutputBytesWithoutPausing = 0; // A nonzero count bypasses the pause. The next read can exceed the remaining count.
+			bool mp_bOutputPaused = false;           // Only the launch thread tracks pause transitions.
 			bool mp_bStarted;
+			bool mp_bStdOutReadPaused = false;       // Only the launch thread updates the read state for both pipes.
+			bool mp_bStdErrReadPaused = false;
+			bool mp_bStdOutReadInFlight = false;
+			bool mp_bStdErrReadInFlight = false;
+			bool mp_bReadsCancelled = false;
+			bool mp_bFinalRead = false;              // On the final pass, stop issuing reads for a pipe once its byte count reaches zero.
+			umint mp_nFinalStdOutBytes = 0;
+			umint mp_nFinalStdErrBytes = 0;
 
 			NThread::CMutual mp_OverallLock;
 
@@ -461,6 +491,7 @@ namespace NMib::NProcess::NPlatform
 
 		CConsoleRedirector::CConsoleRedirector()
 			: mp_pEvent(CreateEventA(nullptr, false, false, nullptr))
+			, mp_pOutputResumeEvent(nullptr)
 			, mp_pStdinWrite(nullptr)
 			, mp_bStarted(false)
 			, mp_NeedTermination(NMib::NProcess::EProcessLaunchCloseFlag_None)
@@ -522,6 +553,12 @@ namespace NMib::NProcess::NPlatform
 			{
 				::CloseHandle(mp_pEvent);
 				mp_pEvent = nullptr;
+			}
+
+			if (mp_pOutputResumeEvent)
+			{
+				::CloseHandle(mp_pOutputResumeEvent);
+				mp_pOutputResumeEvent = nullptr;
 			}
 
 			auto &SubSystem = *g_SubSystem_Process_Platform_Windows_Launch;
@@ -749,12 +786,29 @@ namespace NMib::NProcess::NPlatform
 			return bFailedLaunch;
 		}
 
-		void CConsoleRedirector::f_StopProcess()
+		// A stop can arrive before a threaded launch has a process handle. Save the request until startup succeeds and discard it if
+		// startup fails.
+		void CConsoleRedirector::f_StopProcess(bool _bGroup)
 		{
-			using namespace NStr;
-
 			if (!mp_LastLaunchOptions.m_bCreateNewProcessGroup && mp_LastLaunchOptions.m_RunAsUser.f_IsEmpty())
 				DMibError("Cannot stop a process without m_bCreateNewProcessGroup set on Windows");
+
+			{
+				DMibLock(mp_NeedTerminationLock);
+				if (!mp_bStartFinished)
+				{
+					mp_bStopPending = true;
+					mp_bStopPendingGroup = mp_bStopPendingGroup || _bGroup;
+					return;
+				}
+			}
+
+			fp_StopStartedProcess(_bGroup);
+		}
+
+		void CConsoleRedirector::fp_StopStartedProcess(bool _bGroup)
+		{
+			using namespace NStr;
 
 			// A console control event to process group 0 reaches every process attached to the console, the caller included
 			if (!mp_ProcessID)
@@ -764,11 +818,21 @@ namespace NMib::NProcess::NPlatform
 			// GetConsoleCP detects the caller's console even when GetConsoleWindow returns null.
 			bool bSharesConsole = mp_LastLaunchOptions.m_RunAsUser.f_IsEmpty() && !mp_LastLaunchOptions.m_bConsoleWithoutWindow && GetConsoleCP() != 0;
 
+			// A process stop needs no further action after exit. A group stop may still need to reach surviving members.
+			if (!_bGroup && fp_HasExited())
+				return;
+
 			// A DLL host may lack the Malterlib code to attach to the child's console, so the DLL can signal only children that share the host's console.
+			// A DLL that cannot share the console must report a failed group stop even after the leader exits. Other group members may still
+			// be running.
 			if (fg_GetSys()->f_IsDll() || bSharesConsole)
 			{
 				if (!GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, mp_ProcessID))
-					DMibError("Failed to send GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT): {}"_f << NMib::NPlatform::fg_Win32_GetLastErrorStr());
+				{
+					DWORD SendError = GetLastError();
+					if ((_bGroup && !bSharesConsole) || !fp_HasExited())
+						DMibError("Failed to send GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT): {}"_f << NMib::NPlatform::fg_Win32_GetLastErrorStr(SendError));
+				}
 				return;
 			}
 
@@ -788,7 +852,7 @@ namespace NMib::NProcess::NPlatform
 			if (!CProcessLaunch::fs_LaunchBlock(NFile::CFile::fs_GetProgramPath(), "", StdErr, StdOut, ExitCode, LaunchParams))
 				DMibError("Failed to launch self to signal stop for process: {}{}"_f << StdOut << StdErr);
 
-			if (ExitCode)
+			if (ExitCode && (_bGroup || !fp_HasExited()))
 				DMibError("Failed to launch self to signal stop for process (Exit status {}): {}{}"_f << ExitCode << StdOut << StdErr);
 		}
 
@@ -2212,6 +2276,9 @@ namespace NMib::NProcess::NPlatform
 		void WINAPI CConsoleRedirector::fsp_StdOutReadFinished(DWORD _ErrorCode, DWORD _nBytesTransferred, LPOVERLAPPED _pOverlapped)
 		{
 			CConsoleRedirector *pThis = (CConsoleRedirector *)_pOverlapped->hEvent;
+			pThis->mp_bStdOutReadInFlight = false;
+			pThis->mp_nOutputBytesWithoutPausing -= fg_Min(pThis->mp_nOutputBytesWithoutPausing, umint(_nBytesTransferred));
+			pThis->mp_nFinalStdOutBytes -= fg_Min(pThis->mp_nFinalStdOutBytes, umint(_nBytesTransferred));
 			if (_nBytesTransferred)
 				pThis->fp_OnStdOutput(NMib::NProcess::EProcessLaunchOutputType_StdOut, (uint8 const *)_pOverlapped->Pointer, _nBytesTransferred);
 
@@ -2231,8 +2298,25 @@ namespace NMib::NProcess::NPlatform
 				pThis->fp_OnOutput(NMib::NProcess::EProcessLaunchOutputType_GeneralError, NStr::CStr::CFormat("Read stdout pipe error: {}" DMibNewLine) << Error);
 			}
 
-			if (::ReadFileEx(pThis->mp_pStdoutRead, pThis->mp_StdOutReadBuffer.f_GetArray(), 4096, &pThis->mp_StdOutRead, &CConsoleRedirector::fsp_StdOutReadFinished))
+			if (pThis->mp_bReadsCancelled)
 				return;
+
+			if (pThis->mp_bFinalRead)
+			{
+				if (!pThis->mp_nFinalStdOutBytes)
+					return;
+			}
+			else if (pThis->fp_IsOutputPaused())
+			{
+				pThis->mp_bStdOutReadPaused = true;
+				return;
+			}
+
+			if (::ReadFileEx(pThis->mp_pStdoutRead, pThis->mp_StdOutReadBuffer.f_GetArray(), 4096, &pThis->mp_StdOutRead, &CConsoleRedirector::fsp_StdOutReadFinished))
+			{
+				pThis->mp_bStdOutReadInFlight = true;
+				return;
+			}
 
 			_ErrorCode = GetLastError();
 			if
@@ -2252,6 +2336,9 @@ namespace NMib::NProcess::NPlatform
 		void WINAPI CConsoleRedirector::fsp_StdErrReadFinished(DWORD _ErrorCode, DWORD _nBytesTransferred, LPOVERLAPPED _pOverlapped)
 		{
 			CConsoleRedirector *pThis = (CConsoleRedirector *)_pOverlapped->hEvent;
+			pThis->mp_bStdErrReadInFlight = false;
+			pThis->mp_nOutputBytesWithoutPausing -= fg_Min(pThis->mp_nOutputBytesWithoutPausing, umint(_nBytesTransferred));
+			pThis->mp_nFinalStdErrBytes -= fg_Min(pThis->mp_nFinalStdErrBytes, umint(_nBytesTransferred));
 			if (_nBytesTransferred)
 				pThis->fp_OnStdOutput(NMib::NProcess::EProcessLaunchOutputType_StdErr, (uint8 const *)_pOverlapped->Pointer, _nBytesTransferred);
 
@@ -2271,8 +2358,25 @@ namespace NMib::NProcess::NPlatform
 				pThis->fp_OnOutput(NMib::NProcess::EProcessLaunchOutputType_GeneralError, NStr::CStr::CFormat("Read stderr pipe error: {}" DMibNewLine) << Error);
 			}
 
-			if (::ReadFileEx(pThis->mp_pStderrRead, pThis->mp_StdErrReadBuffer.f_GetArray(), 4096, &pThis->mp_StdErrRead, &CConsoleRedirector::fsp_StdErrReadFinished))
+			if (pThis->mp_bReadsCancelled)
 				return;
+
+			if (pThis->mp_bFinalRead)
+			{
+				if (!pThis->mp_nFinalStdErrBytes)
+					return;
+			}
+			else if (pThis->fp_IsOutputPaused())
+			{
+				pThis->mp_bStdErrReadPaused = true;
+				return;
+			}
+
+			if (::ReadFileEx(pThis->mp_pStderrRead, pThis->mp_StdErrReadBuffer.f_GetArray(), 4096, &pThis->mp_StdErrRead, &CConsoleRedirector::fsp_StdErrReadFinished))
+			{
+				pThis->mp_bStdErrReadInFlight = true;
+				return;
+			}
 
 			_ErrorCode = GetLastError();
 			if
@@ -2318,7 +2422,7 @@ namespace NMib::NProcess::NPlatform
 				mp_StdErrRead.Pointer = mp_StdErrReadBuffer.f_GetArray();
 			}
 
-			fsp_StdErrReadFinished(0, 0, &mp_StdOutRead);
+			fsp_StdErrReadFinished(0, 0, &mp_StdErrRead);
 
 			return 0;
 		}
@@ -2335,12 +2439,62 @@ namespace NMib::NProcess::NPlatform
 		aint CConsoleRedirector::f_Main()
 		{
 			NStr::CStr Errors;
-			if (!fp_DoStart(Errors))
+			bool bStarted = fp_DoStart(Errors);
+
+			bool bStopPending;
+			bool bStopPendingGroup;
+			{
+				DMibLock(mp_NeedTerminationLock);
+				mp_bStartFinished = true;
+				bStopPending = fg_Exchange(mp_bStopPending, false);
+				bStopPendingGroup = fg_Exchange(mp_bStopPendingGroup, false);
+			}
+
+			if (!bStarted)
 			{
 				fp_OnLaunched(Errors, mp_pChildProcess, false);
 				return 0;
 			}
+
+			// Handle pending stops before the launch callback, which may wait for the child to respond. Errors here belong to the launch. The
+			// proxy adds its error prefix when the dispatch thread itself fails to stop the child.
+			NStr::CStr StopErrors;
+			if (bStopPending)
+			{
+				try
+				{
+					fp_StopStartedProcess(bStopPendingGroup);
+				}
+				catch (NException::CException const &_Exception)
+				{
+					StopErrors = _Exception.f_GetErrorStr() + "\n";
+				}
+			}
+
 			fp_OnLaunched(Errors, mp_pChildProcess, true);
+
+			if (!StopErrors.f_IsEmpty())
+				fp_OnOutput(NMib::NProcess::EProcessLaunchOutputType_GeneralError, StopErrors);
+
+			if (mp_pUnhandledOutput)
+			{
+				mp_pUnhandledOutput->f_SetOnResume
+					(
+						[pOutputResumeEvent = mp_pOutputResumeEvent]
+						{
+							SetEvent(pOutputResumeEvent);
+						}
+					)
+				;
+			}
+
+			// Pending callbacks may finish after the launch context is gone. Disconnect the wakeup before releasing the context.
+			auto ClearOnResume = g_OnScopeExit / [&]
+				{
+					if (mp_pUnhandledOutput)
+						mp_pUnhandledOutput->f_SetOnResume({});
+				}
+			;
 
 			{
 				// If duplication fails, the launch thread can still check for errors when the wait times out.
@@ -2352,6 +2506,7 @@ namespace NMib::NProcess::NPlatform
 			HANDLE WaitForHandles[4];
 			WaitForHandles[0] = mp_pChildProcess;
 			WaitForHandles[1] = mp_pEvent;
+			WaitForHandles[2] = mp_pOutputResumeEvent;
 
 			bool bExited = false;
 
@@ -2363,7 +2518,7 @@ namespace NMib::NProcess::NPlatform
 
 			while (true)
 			{
-				DWORD Object = WaitForMultipleObjectsEx(2, WaitForHandles, false, 10000, true);
+				DWORD Object = WaitForMultipleObjectsEx(3, WaitForHandles, false, 10000, true);
 
 				if (mp_bStdInErrorsPending.f_Load())
 					fp_ReportStdInErrors(false);
@@ -2415,7 +2570,7 @@ namespace NMib::NProcess::NPlatform
 						{
 							try
 							{
-								f_StopProcess();
+								f_StopProcess(false);
 							}
 							catch (NException::CException const &_Exception)
 							{
@@ -2441,21 +2596,51 @@ namespace NMib::NProcess::NPlatform
 						}
 						break;
 					}
+
+					fp_ResumePausedReads();
 				}
+				else if (Object == WAIT_OBJECT_0 + 2)
+					fp_ResumePausedReads();
 			}
 
-			// Read any outstading IO
+			// Request termination of remaining sandbox processes before the final drain. Pending writes can still finish during the drain.
+			if (bExited)
+				fp_ClearSandbox();
+
+			// On exit or detach, bypass the pending-output limit. Base each pipe's final byte count on the bytes available and any pending read.
+			// A read can exceed the remaining count, but once the count is zero the reader stops issuing new reads.
+			mp_bFinalRead = true;
 			while (SleepEx(0, true) == WAIT_IO_COMPLETION)
 				;
 
-			// Cancel IO
+			mp_nFinalStdOutBytes = fsp_PipeOutputBytes(mp_pStdoutRead) + (mp_bStdOutReadInFlight ? mp_StdOutReadBuffer.f_GetLen() : 0);
+			mp_nFinalStdErrBytes = fsp_PipeOutputBytes(mp_pStderrRead) + (mp_bStdErrReadInFlight ? mp_StdErrReadBuffer.f_GetLen() : 0);
+			if (!mp_bStdOutReadInFlight && mp_nFinalStdOutBytes)
+				fsp_StdOutReadFinished(0, 0, &mp_StdOutRead);
+			if (!mp_bStdErrReadInFlight && mp_nFinalStdErrBytes)
+				fsp_StdErrReadFinished(0, 0, &mp_StdErrRead);
+
+			while (true)
+			{
+				while (SleepEx(0, true) == WAIT_IO_COMPLETION)
+					;
+
+				// Wait only while a pending read has data available. A descendant can keep an empty pipe open indefinitely.
+				if (!(mp_bStdOutReadInFlight && fsp_PipeHasOutput(mp_pStdoutRead)) && !(mp_bStdErrReadInFlight && fsp_PipeHasOutput(mp_pStderrRead)))
+					break;
+
+				SleepEx(INFINITE, true);
+			}
+
+			// Cancellation can race with a successful read. Deliver any remaining bytes before reporting exit and prevent the completion
+			// callbacks from starting new reads.
+			mp_bReadsCancelled = true;
 			CancelIo(mp_pStdoutRead);
 			if (mp_pStderrRead)
 				CancelIo(mp_pStderrRead);
 
-			// Wait for cancellation
-			while (SleepEx(0, true) == WAIT_IO_COMPLETION)
-				;
+			while (mp_bStdOutReadInFlight || mp_bStdErrReadInFlight)
+				SleepEx(INFINITE, true);
 
 			fp_ReportStdInErrors(true);
 
@@ -2471,11 +2656,103 @@ namespace NMib::NProcess::NPlatform
 				}
 			}
 
-			if (bExited)
-				fp_ClearSandbox();
-
 			fp_Close();
 			return 0;
+		}
+
+		// Only the launch thread records transitions into and out of a pause.
+		bool CConsoleRedirector::fp_IsOutputPaused()
+		{
+			bool bPaused = fp_ShouldPauseOutput();
+#if DMibConfig_Tests_Enable
+			if (bPaused && !mp_bOutputPaused && mp_LastLaunchOptions.m_fOnOutputPaused)
+				mp_LastLaunchOptions.m_fOnOutputPaused();
+#endif
+
+			mp_bOutputPaused = bPaused;
+			return bPaused;
+		}
+
+		// Bypass the pending-output limit during close because the closing thread may also process queued output.
+		bool CConsoleRedirector::fp_ShouldPauseOutput()
+		{
+			if (!mp_pUnhandledOutput || !mp_pUnhandledOutput->f_IsPaused())
+				return false;
+
+			bool bTreeTerminated;
+			{
+				DMibLock(mp_NeedTerminationLock);
+				if (mp_bClosed || mp_bOutputWithoutPausing)
+					return false;
+
+				bTreeTerminated = fg_Exchange(mp_bTreeTerminated, false);
+			}
+
+			// Allow extra room for writes already in progress when the tree was terminated.
+			if (bTreeTerminated)
+				fp_ReadPipeOutputWithoutPausing(2 * 64 * 1024);
+
+			return mp_nOutputBytesWithoutPausing == 0;
+		}
+
+		void CConsoleRedirector::fp_ReadPipeOutputWithoutPausing(umint _nExtraBytes)
+		{
+			mp_nOutputBytesWithoutPausing = fg_Max(mp_nOutputBytesWithoutPausing, fsp_PipeOutputBytes(mp_pStdoutRead) + fsp_PipeOutputBytes(mp_pStderrRead) + _nExtraBytes);
+		}
+
+		auto CConsoleRedirector::fp_CountUnhandled(umint _nBytes) -> NStorage::TCSharedPointer<NPrivate::CUnhandledOutput::CBytes>
+		{
+			return fg_Construct(mp_pUnhandledOutput, _nBytes);
+		}
+
+		// Allow a bounded read above the pending-output limit because the caller may wait for exit before processing queued output.
+		void CConsoleRedirector::f_ReadTerminatedTreeOutput()
+		{
+			{
+				DMibLock(mp_NeedTerminationLock);
+				mp_bTreeTerminated = true;
+			}
+			SetEvent(mp_pOutputResumeEvent);
+		}
+
+		umint CConsoleRedirector::fsp_PipeOutputBytes(HANDLE _pPipe)
+		{
+			DWORD nAvailable = 0;
+			if (!_pPipe || !::PeekNamedPipe(_pPipe, nullptr, 0, nullptr, &nAvailable, nullptr))
+				return 0;
+
+			return nAvailable;
+		}
+
+		// If PeekNamedPipe fails, stop waiting for data and let cancellation complete the read.
+		bool CConsoleRedirector::fsp_PipeHasOutput(HANDLE _pPipe)
+		{
+			DWORD nAvailable = 0;
+			if (!::PeekNamedPipe(_pPipe, nullptr, 0, nullptr, &nAvailable, nullptr))
+				return false;
+
+			return nAvailable > 0;
+		}
+
+		// The process can exit before the launch finishes delivering output. Check the process handle while it is still available.
+		bool CConsoleRedirector::fp_HasExited()
+		{
+			DMibLock(mp_ChildProcessLock);
+			if (!mp_pChildProcess)
+				return mp_bClosedProcessExited;
+
+			return WaitForSingleObject(mp_pChildProcess, 0) == WAIT_OBJECT_0;
+		}
+
+		void CConsoleRedirector::fp_ResumePausedReads()
+		{
+			if (fp_IsOutputPaused())
+				return;
+
+			if (fg_Exchange(mp_bStdOutReadPaused, false))
+				fsp_StdOutReadFinished(0, 0, &mp_StdOutRead);
+			if (fg_Exchange(mp_bStdErrReadPaused, false))
+				fsp_StdErrReadFinished(0, 0, &mp_StdErrRead);
 		}
 
 		void CConsoleRedirector::fp_OnLaunched(NMib::NStr::CStr const &_Error, void *_pProcess, bool _bSuccess)
@@ -2525,8 +2802,11 @@ namespace NMib::NProcess::NPlatform
 					NStorage::TCSharedPointer<CConsoleRedirector> pThis = fg_Explicit(this);
 					mp_LastLaunchOptions.m_fDispatcher
 						(
-							[_OutputType, _Output, pThis]()
+							[_OutputType, _Output, pThis, pUnhandled = fp_CountUnhandled(_Output.f_GetLen())]()
 							{
+								// The dispatcher may retain the callable after invoking it. Release the byte count when the callback returns.
+								auto UnhandledUntilReturn = fg_Move(*pUnhandled);
+
 								pThis->mp_LastLaunchOptions.m_fOnOutput(_OutputType, _Output);
 							}
 						)
@@ -2551,11 +2831,15 @@ namespace NMib::NProcess::NPlatform
 
 			if (mp_LastLaunchOptions.m_fDispatcher)
 			{
+				auto pUnhandled = fp_CountUnhandled(Output.f_GetLen());
 				NStorage::TCSharedPointer<CConsoleRedirector> pThis = fg_Explicit(this);
 				mp_LastLaunchOptions.m_fDispatcher
 					(
-						[_OutputType, Output = fg_Move(Output), pThis]()
+						[_OutputType, Output = fg_Move(Output), pThis, pUnhandled = fg_Move(pUnhandled)]()
 						{
+							// The dispatcher may retain the callable after invoking it. Release the byte count when the callback returns.
+							auto UnhandledUntilReturn = fg_Move(*pUnhandled);
+
 							pThis->mp_LastLaunchOptions.m_fOnOutputBinary(_OutputType, Output);
 						}
 					)
@@ -2962,17 +3246,25 @@ namespace NMib::NProcess::NPlatform
 			return bOK;
 		}
 
-		bool CConsoleRedirector::f_Open(NMib::NProcess::CProcessLaunchParams const &_Options)
+		bool CConsoleRedirector::f_Open(NMib::NProcess::CProcessLaunchParams const &_Options, NStorage::TCSharedPointer<NPrivate::CUnhandledOutput> &&_pUnhandledOutput)
 		{
 			mp_LastLaunchOptions = _Options;
+			mp_pUnhandledOutput = fg_Move(_pUnhandledOutput);
 			return true;
 		}
 
 		bool CConsoleRedirector::f_StartRedirector(EProcessLaunchCloseFlag _Flags)
 		{
+			using namespace NStr;
+
 			if (mp_bStarted)
 				DMibError(NStr::CStrNonTracked("Launch has already been started"));
 			mp_bStarted = true;
+
+			mp_pOutputResumeEvent = CreateEventA(nullptr, false, false, nullptr);
+			if (!mp_pOutputResumeEvent)
+				DMibError("CreateEvent failed while setting up the event to resume output: {}"_f << NMib::NPlatform::fg_Win32_GetLastErrorStr());
+
 			// Increase ref count for thread
 			if (mp_LastLaunchOptions.m_bThreaded)
 			{
@@ -3005,6 +3297,8 @@ namespace NMib::NProcess::NPlatform
 					;
 					if (_Flags & (NMib::NProcess::EProcessLaunchCloseFlag_LingerUntilDone | NMib::NProcess::EProcessLaunchCloseFlag_BlockOnExit))
 						mp_bNeedWait = true;
+					// The caller runs the launch loop and may also handle output. Waiting for the caller to handle queued output would deadlock.
+					mp_bClosed = true;
 				}
 
 				SetEvent(mp_pEvent);
@@ -3019,6 +3313,8 @@ namespace NMib::NProcess::NPlatform
 			DMibLock(mp_PipeLock);
 			{
 				DMibLock(mp_ChildProcessLock);
+				if (mp_pChildProcess)
+					mp_bClosedProcessExited = WaitForSingleObject(mp_pChildProcess, 0) == WAIT_OBJECT_0;
 				fp_DestroyHandle(mp_pChildProcess);
 			}
 			fp_DestroyHandle(mp_pStdinWrite);
@@ -3110,6 +3406,7 @@ namespace NMib::NProcess::NPlatform
 			{
 				DMibLock(mp_NeedTerminationLock);
 				mp_bNeedWait = false;
+				mp_bOutputWithoutPausing = true; // Output callbacks may no longer run during shutdown.
 			}
 			SetEvent(mp_pEvent);
 		}
@@ -3145,6 +3442,7 @@ namespace NMib::NProcess::NPlatform
 					;
 					if (_Flags & (NMib::NProcess::EProcessLaunchCloseFlag_LingerUntilDone | NMib::NProcess::EProcessLaunchCloseFlag_BlockOnExit))
 						mp_bNeedWait = true;
+					mp_bClosed = true;
 					bNeedWait = mp_bNeedWait;
 				}
 				SetEvent(mp_pEvent);
@@ -3370,7 +3668,7 @@ namespace NMib::NProcess::NPlatform
 	}
 }
 
-void *NMib::NProcess::NPlatform::fg_ProcessLaunch_Open(CProcessLaunchParams const &_Params)
+auto NMib::NProcess::NPlatform::fg_ProcessLaunch_Open(CProcessLaunchParams const &_Params, NStorage::TCSharedPointer<NPrivate::CUnhandledOutput> &&_pUnhandledOutput) -> void *
 {
 	NStorage::TCSharedPointer<CConsoleRedirector> pRedir = fg_Construct();
 
@@ -3385,7 +3683,7 @@ void *NMib::NProcess::NPlatform::fg_ProcessLaunch_Open(CProcessLaunchParams cons
 		)
 	;
 
-	pRedir->f_Open(_Params);
+	pRedir->f_Open(_Params, fg_Move(_pUnhandledOutput));
 
 	CleanupRef.f_Clear();
 
@@ -3446,14 +3744,14 @@ void NMib::NProcess::NPlatform::fg_ProcessLaunch_Stop(void *_pLaunch)
 {
 	CConsoleRedirector *pLaunch = fg_AutoStaticCast(_pLaunch);
 
-	pLaunch->f_StopProcess();
+	pLaunch->f_StopProcess(false);
 }
 
 void NMib::NProcess::NPlatform::fg_ProcessLaunch_StopGroup(void *_pLaunch)
 {
 	CConsoleRedirector *pLaunch = fg_AutoStaticCast(_pLaunch);
 
-	pLaunch->f_StopProcess();
+	pLaunch->f_StopProcess(true);
 }
 
 void NMib::NProcess::NPlatform::fg_ProcessLaunch_TerminateTree(void *_pLaunch)
@@ -3461,6 +3759,7 @@ void NMib::NProcess::NPlatform::fg_ProcessLaunch_TerminateTree(void *_pLaunch)
 	CConsoleRedirector *pLaunch = fg_AutoStaticCast(_pLaunch);
 	NStr::CStr Log;
 	pLaunch->f_TerminateTree(Log);
+	pLaunch->f_ReadTerminatedTreeOutput();
 }
 
 NMib::NProcess::CProcessStatistics NMib::NProcess::NPlatform::fg_ProcessLaunch_GetExecutionStatistics(void *_pLaunch)

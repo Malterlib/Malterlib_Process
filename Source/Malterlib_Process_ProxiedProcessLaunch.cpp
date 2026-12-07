@@ -11,9 +11,10 @@
 
 namespace NMib::NProcess::NPrivate
 {
+	// In version 0x106, a server message with its reply flag clear and ID zero is a notification.
 	enum EProtocolVersion : uint32
 	{
-		EProtocolVersion_Current = 0x105
+		EProtocolVersion_Current = 0x106
 	};
 
 	struct CHandleMessageVisitor;
@@ -1151,7 +1152,7 @@ namespace NMib::NProcess
 		{
 			struct CServerReference
 			{
-				CServerReference(NMib::NThread::CMutualManyRead &_Lock, CProxiedLaunchServer::CInternal *_pServer);
+				CServerReference(NMib::NThread::CMutualManyRead &_Lock, CProxiedLaunchServer::CInternal * const &_pServer);
 				CServerReference(CServerReference &&_Ref);
 
 				CProxiedLaunchServer::CInternal *f_GetServer() const;
@@ -1189,6 +1190,9 @@ namespace NMib::NProcess
 		template <typename tf_CMessage>
 		void f_SendMessageAsync(tf_CMessage const &_Message, NFunction::TCFunction<void (NConcurrency::TCAsyncResult<typename tf_CMessage::CResponse> const &_Result)> const &_fResponse);
 
+		template <typename tf_CMessage>
+		void f_SendNotification(tf_CMessage const &_Message);
+
 		void f_AddLaunchState(uint64 _LaunchID, NStorage::TCSharedPointer<CLaunchState> const &_pState);
 		void f_RemoveLaunchState(uint64 _LaunchID);
 		NStorage::TCSharedPointer<CLaunchState> f_GetLaunchState(uint64 _LaunchID);
@@ -1214,13 +1218,16 @@ namespace NMib::NProcess
 
 		NContainer::TCThreadSafeQueue<NFunction::TCFunctionMovable<void ()>> m_DispatchQueue;
 
+		NThread::CMutual m_SendLock; // Launch threads and the dispatch thread share one stream and must write complete packets.
+
 	private:
 		void fp_Send(NContainer::CByteVector &&_Packet, NFunction::TCFunction<void (NStr::CStr const &_Error)> &&_fOnError);
 	};
 
-	CProxiedLaunchServer::CInternal::CLaunchState::CServerReference::CServerReference(NMib::NThread::CMutualManyRead &_Lock, CProxiedLaunchServer::CInternal *_pServer)
-		: mp_pServer(_pServer)
-		, mp_Lock(_Lock)
+	// Pass the pointer by reference so the read lock protects the load. The dispatch thread can detach the server concurrently.
+	CProxiedLaunchServer::CInternal::CLaunchState::CServerReference::CServerReference(NMib::NThread::CMutualManyRead &_Lock, CProxiedLaunchServer::CInternal * const &_pServer)
+		: mp_Lock(_Lock)
+		, mp_pServer(_pServer)
 	{
 	}
 
@@ -1251,12 +1258,16 @@ namespace NMib::NProcess
 	{
 	}
 
+	// Release m_ThreadLock before joining the dispatch thread. During shutdown the dispatch thread needs the server write lock, and a
+	// launch thread may hold the read lock while taking m_ThreadLock to queue cleanup. Clear any launches whose cleanup never ran.
 	CProxiedLaunchServer::CInternal::~CInternal()
 	{
+		NStorage::TCUniquePointer<NThread::CThreadObject> pThreadObject;
 		{
 			DMibLock(m_ThreadLock);
-			m_pThreadObject.f_Clear();
+			pThreadObject = fg_Move(m_pThreadObject);
 		}
+		pThreadObject.f_Clear();
 
 		f_ClearLaunches();
 	}
@@ -1283,6 +1294,8 @@ namespace NMib::NProcess
 	{
 		NStr::CStr Base64Data = NEncoding::fg_Base64Encode(_Data);
 		Base64Data += "\n";
+
+		DMibLock(m_SendLock);
 		NSys::fg_ConsoleOutputRaw(Base64Data);
 	}
 
@@ -1341,7 +1354,8 @@ namespace NMib::NProcess
 		m_DispatchQueue.f_Push(fg_Move(_fToDispatch));
 		{
 			DMibLock(m_ThreadLock);
-			m_pThreadObject->m_EventWantQuit.f_Signal();
+			if (m_pThreadObject)
+				m_pThreadObject->m_EventWantQuit.f_Signal();
 		}
 	}
 
@@ -1441,6 +1455,8 @@ namespace NMib::NProcess
 
 			NStorage::TCSharedPointer<COnScopeExitShared> pCleanupLaunch = fg_Construct();
 
+			// Send output directly from the launch thread. A slow client then slows the pipe reader, and a blocked stdin write on the dispatch
+			// thread still lets the child finish writing output.
 			auto Params = mp_Params;
 			Params.m_fOnStateChange = [pState, pCleanupLaunch](CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)
 				{
@@ -1450,6 +1466,24 @@ namespace NMib::NProcess
 					auto Server = pState->f_GetServer();
 					if (Server.f_GetServer())
 					{
+						switch (_State.f_GetTypeID())
+						{
+						case EProcessLaunchState_Launched: break;
+						case EProcessLaunchState_LaunchFailed:
+						case EProcessLaunchState_Exited:
+							// The launch cannot destroy itself on its own thread. Queue cleanup before notifying the client so subsequent requests see that
+							// the launch has ended.
+							Server.f_GetServer()->f_Dispatch
+								(
+									[pState]
+									{
+										pState->m_pLaunch.f_Clear();
+									}
+								)
+							;
+							break;
+						}
+
 						Server.f_GetServer()->f_SendMessageAsync
 							(
 								Message
@@ -1465,16 +1499,6 @@ namespace NMib::NProcess
 								}
 							)
 						;
-
-						switch (_State.f_GetTypeID())
-						{
-						case EProcessLaunchState_Launched: break;
-						case EProcessLaunchState_LaunchFailed:
-						case EProcessLaunchState_Exited:
-							// Clear out any references to lambdas
-							pState->m_pLaunch.f_Clear();
-							break;
-						}
 					}
 				}
 			;
@@ -1491,26 +1515,12 @@ namespace NMib::NProcess
 				}
 			;
 
-			Params.m_fDispatcher = [pState](NFunction::TCFunction<void ()> const &_fToDispatch)
-				{
-					auto Server = pState->f_GetServer();
-					if (Server.f_GetServer())
-						Server.f_GetServer()->f_Dispatch(_fToDispatch);
-				}
-			;
-
 			_pServer->f_AddLaunchState(pState->m_LaunchID, pState);
 
-			_pServer->f_Dispatch
-				(
-					[pState, _fOnResponse, Params, pCleanupLaunch]()
-					{
-						pState->m_pLaunch = fg_Construct(Params, pState->m_DestructFlags);
-						CResponse Reponse;
-						_fOnResponse(Reponse);
-					}
-				)
-			;
+			// Construct the launch before handling the next packet. A stop or close can follow the launch request immediately.
+			pState->m_pLaunch = fg_Construct(Params, pState->m_DestructFlags);
+			CResponse Reponse;
+			_fOnResponse(Reponse);
 		}
 
 		void CProcessLaunch_StateChange::f_HandleMessage(CProxiedLaunchClient::CInternal *_pClient, NFunction::TCFunction<void (CResponse &_Response)> const &_fOnResponse)
@@ -1584,6 +1594,7 @@ namespace NMib::NProcess
 
 		void CProcessLaunch_Input::f_HandleMessage(CProxiedLaunchServer::CInternal *_pServer, NFunction::TCFunction<void (CResponse &_Response)> const &_fOnResponse)
 		{
+			// Wait for EProcessLaunchState_Launched before sending input. The launch discards writes while the stdin pipe is unavailable.
 			auto pState = _pServer->f_GetLaunchState(mp_LaunchID);
 			if (pState && pState->m_pLaunch && pState->m_pLaunch->f_IsOpen())
 				pState->m_pLaunch->f_SendStdIn(this->mp_Input);
@@ -1626,9 +1637,20 @@ namespace NMib::NProcess
 
 		void CProcessLaunch_Stop::f_HandleMessage(CProxiedLaunchServer::CInternal *_pServer, NFunction::TCFunction<void (CResponse &_Response)> const &_fOnResponse)
 		{
+			// The stop reply has no error field. Report failures through the launch's error output so the dispatch thread can continue serving
+			// other requests.
 			auto pState = _pServer->f_GetLaunchState(mp_LaunchID);
 			if (pState && pState->m_pLaunch && pState->m_pLaunch->f_IsOpen())
-				pState->m_pLaunch->f_StopProcess();
+			{
+				try
+				{
+					pState->m_pLaunch->f_StopProcess();
+				}
+				catch (NException::CException const &_Exception)
+				{
+					pState->f_SendStdOutput(EProcessLaunchOutputType_GeneralError, NStr::CStr::CFormat("error: {}" DMibNewLine) << _Exception.f_GetErrorStr());
+				}
+			}
 			CResponse Reponse;
 			_fOnResponse(Reponse);
 		}
@@ -1982,9 +2004,10 @@ namespace NMib::NProcess
 						this
 						, Stream
 						, MessageID
-						, [this](NContainer::CByteVector &&_SendReply)
+						, [this, MessageID](NContainer::CByteVector &&_SendReply)
 						{
-							f_SendPacket(_SendReply, NFunction::TCFunction<void (NStr::CStr const &_Error)>());
+							if (MessageID != 0) // The client sends no reply to a notification.
+								f_SendPacket(_SendReply, NFunction::TCFunction<void (NStr::CStr const &_Error)>());
 						}
 					)
 				;
@@ -2152,6 +2175,8 @@ namespace NMib::NProcess
 		auto ErrorLambda = fg_LambdaMove(ErrorScope);
 
 		uint32 MessageID = ++m_MessageID;
+		if (MessageID == 0)
+			MessageID = ++m_MessageID; // The client would treat a server request with ID zero as a notification.
 		NStream::TCBinaryStreamMemory<> Stream;
 		Stream << uint8(0); // Not reply
 		Stream << MessageID;
@@ -2198,6 +2223,20 @@ namespace NMib::NProcess
 				}
 			)
 		;
+	}
+
+	// Output must not accumulate reply handlers while the dispatch thread is blocked writing stdin. A notification requires no reply.
+	template <typename tf_CMessage>
+	void CProxiedLaunchServer::CInternal::f_SendNotification(tf_CMessage const &_Message)
+	{
+		NStream::TCBinaryStreamMemory<> Stream;
+		Stream << uint8(0);
+		Stream << uint32(0);
+		uint32 TypeID = NPrivate::TCTypeToID<tf_CMessage>::mc_Value;
+		Stream << TypeID;
+		Stream << _Message;
+
+		f_SendPacket(Stream.f_MoveVectorOptimized());
 	}
 
 	CProxiedLaunchClient::CInternal::CLaunchState::CLaunchState(CProxiedLaunchClient::CInternal *_pClient, CProcessLaunchParams const &_Params, EProcessLaunchCloseFlag _DestructFlags)
@@ -2256,6 +2295,9 @@ namespace NMib::NProcess
 		)
 		const
 	{
+		// The client counts bytes from the shared proxy pipe until the receive callback returns. Writing to the proxy temporarily
+		// bypasses the pause. A launch's own dispatcher queue is outside the limit because pausing for it would stall every launch.
+
 		// The server sends stdout and stderr as read, in a string that can hold any byte
 		if (m_Params.m_fOnOutputBinary && (_OutputType == EProcessLaunchOutputType_StdOut || _OutputType == EProcessLaunchOutputType_StdErr))
 		{
@@ -2330,27 +2372,12 @@ namespace NMib::NProcess
 		{
 			NPrivate::CProcessLaunch_Output Message(m_LaunchID, _OutputType, _Output);
 
+			// The read lock prevents detachment during a potentially blocking write. During disconnect, the client requests termination
+			// if the final state callback has not signaled m_ServerExited within five seconds.
 			auto Server = f_GetServer();
 
 			if (Server.f_GetServer())
-			{
-				NStorage::TCSharedPointer<CLaunchState> pState2 = fg_Explicit(&fg_RemoveQualifiers(*this));
-				Server.f_GetServer()->f_SendMessageAsync
-					(
-						Message
-						, [pState2](NConcurrency::TCAsyncResult<NPrivate::CProcessLaunch_Output::CResponse> const &_Result)
-						{
-							if (!_Result)
-							{
-								pState2->m_pLaunch.f_Clear();
-								auto Server = pState2->f_GetServer();
-								if (Server.f_GetServer())
-									Server.f_GetServer()->f_RemoveLaunchState(pState2->m_LaunchID);
-							}
-						}
-					)
-				;
-			}
+				Server.f_GetServer()->f_SendNotification(Message);
 		}
 	}
 }

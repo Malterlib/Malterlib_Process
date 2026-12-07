@@ -5,6 +5,7 @@
 
 #include <Mib/Core/Core>
 #include "Malterlib_Process_Platform.h"
+#include "Malterlib_Process_ProcessLaunchUnhandledOutput.h"
 
 #include <Mib/Storage/Variant>
 
@@ -216,6 +217,10 @@ namespace NMib::NProcess
 		// Stdout and stderr as read, in place of m_fOnOutput, which still gets the other output. Proxies carry output as text
 		NFunction::TCFunction<void (EProcessLaunchOutputType _OutputType, NContainer::CIOByteVector const &_Output)> m_fOnOutputBinary;
 		NFunction::TCFunction<void (NFunction::TCFunction<void ()> const &_fFunctor)> m_fDispatcher;
+		umint m_MaxUnhandledOutputBytes = 4 * 1024 * 1024; // Threshold for pausing reads while previously read output awaits processing.
+#if DMibConfig_Tests_Enable
+		NFunction::TCFunction<void ()> m_fOnOutputPaused; // This callback runs on the launch thread and must never block. Proxied launches omit it.
+#endif
 	};
 
 	struct CProcessLaunch
@@ -237,6 +242,9 @@ namespace NMib::NProcess
 		umint f_GetProcessID() const;
 		void f_StopProcess() const; // Soft termination
 		void f_StopProcessGroup() const;
+#ifndef DPlatformFamily_Windows
+		void f_Signal(int32 _Signal) const;
+#endif
 		void f_TerminateProcessTree() const; // Kills the process and its descendants and leaves the launch open
 
 		CProcessStatistics f_GetExecutionStatistics() const;
@@ -312,6 +320,7 @@ namespace NMib::NProcess
 	private:
 		friend struct CProcessLaunchActor;
 
+		CProcessLaunch(CProcessLaunchParams const &_Params, EProcessLaunchCloseFlag _DestructFlags, NStorage::TCSharedPointer<NPrivate::CUnhandledOutput> const &_pUnhandledOutput);
 		CProcessLaunch(CProcessLaunch const &_Other) = delete;
 		CProcessLaunch &operator = (CProcessLaunch const &_Other) = delete;
 
@@ -320,6 +329,7 @@ namespace NMib::NProcess
 		NStr::CStr fp_SendStdInBinary(NContainer::CIOByteVector const &_Data) const;
 
 		void *mp_pProcessLaunch;
+		NStorage::TCSharedPointer<NPrivate::CUnhandledOutput> mp_pUnhandledOutput; // Only launches with a dispatcher use this counter to resume reads during stdin writes.
 		EProcessLaunchCloseFlag mp_DestructFlags;
 	};
 }

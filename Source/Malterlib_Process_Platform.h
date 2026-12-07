@@ -10,6 +10,11 @@ namespace NMib::NProcess
 {
 	struct CProcessLaunchParams;
 
+	namespace NPrivate
+	{
+		struct CUnhandledOutput;
+	}
+
 	enum EProcessLaunchCloseFlag
 	{
 		EProcessLaunchCloseFlag_None                   = 0
@@ -144,7 +149,7 @@ namespace NMib::NProcess
 
 		auto fg_Process_StdInReader_RegisterScreenChange(NFunction::TCFunction<void (NSys::CConsoleProperties const &_ConsoleProperties)> &&_fOnScreenChange) -> NMib::COnScopeExitShared;
 
-		void *fg_ProcessLaunch_Open(NMib::NProcess::CProcessLaunchParams const &_Params);
+		auto fg_ProcessLaunch_Open(NMib::NProcess::CProcessLaunchParams const &_Params, NStorage::TCSharedPointer<NMib::NProcess::NPrivate::CUnhandledOutput> &&_pUnhandledOutput) -> void *;
 		void fg_ProcessLaunch_Start(void *_pLaunch, NMib::NProcess::EProcessLaunchCloseFlag _DestructFlags);
 		void fg_ProcessLaunch_Close(void *_pLaunch, NMib::NProcess::EProcessLaunchCloseFlag _Flags);
 		bool fg_ProcessLaunch_IsRunning(void *_pLaunch);
@@ -155,6 +160,9 @@ namespace NMib::NProcess
 		fp64 fg_ProcessLaunch_GetRunningTime(void *_pLaunch);
 		umint fg_ProcessLaunch_GetID(void *_pLaunch);
 		void fg_ProcessLaunch_Stop(void *_pLaunch);
+#ifndef DPlatformFamily_Windows
+		void fg_ProcessLaunch_Signal(void *_pLaunch, int32 _Signal);
+#endif
 		void fg_ProcessLaunch_StopGroup(void *_pLaunch);
 		void fg_ProcessLaunch_TerminateTree(void *_pLaunch);
 
