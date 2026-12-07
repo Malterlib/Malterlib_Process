@@ -10,12 +10,7 @@
 #include <Mib/Process/StdInActor>
 
 #include "Malterlib_Process_ProcessLaunchActor.h"
-
-#ifndef DPlatformFamily_Windows
-#	include <Mib/Core/PlatformSpecific/PosixErrNo>
-#	include <errno.h>
-#	include <signal.h>
-#endif
+#include "Malterlib_Process_ProcessLaunchUnhandledOutput.h"
 
 namespace NMib::NProcess
 {
@@ -143,6 +138,8 @@ namespace NMib::NProcess
 			}
 		;
 
+		// The exit comes after the output that waits for the callbacks. A callback actor that holds its output callbacks until this teardown is done
+		// waits for itself, as a synchronous actor call does, and actors are never called synchronously.
 		co_await fg_Move(PendingStopPromise.m_Future);
 
 		co_await fg_Move(Internal.m_SendSequencer).f_Destroy().f_Wrap() > NConcurrency::fg_LogError("ProcessLaunch", "Failed to destroy send sequencer");
@@ -375,11 +372,12 @@ namespace NMib::NProcess
 				if (!ThisActor)
 					return; // Already deleted
 
-				NConcurrency::g_Dispatch(ThisActor) / [pThis = m_pThis, _OutputType, Output = _Output]() mutable
+				NStorage::TCSharedPointer<NPrivate::CUnhandledOutput::CBytes> pUnhandled = fg_Construct(m_pUnhandledOutput, _Output.f_GetLen());
+				NConcurrency::g_Dispatch(ThisActor) / [pThis = m_pThis, _OutputType, Output = _Output, pUnhandled = fg_Move(pUnhandled)]() mutable
 					{
 						auto &Internal = *pThis->mp_pInternal;
 						if (Internal.m_fOnOutputBinary)
-							Internal.m_fOnOutputBinary.f_CallDiscard(_OutputType, fg_Move(Output));
+							fs_KeepUnhandledUntilDone(Internal.m_fOnOutputBinary(_OutputType, fg_Move(Output)), fg_Move(pUnhandled));
 					}
 					> NConcurrency::g_DiscardResult
 				;
@@ -466,7 +464,9 @@ namespace NMib::NProcess
 				if (!ThisActor)
 					return; // Already deleted
 
-				NConcurrency::g_Dispatch(ThisActor) / [pThis = m_pThis, _OutputType, Output = fg_Move(Output), ToLog = m_ToLog, LogName = m_LogName]() mutable
+				NStorage::TCSharedPointer<NPrivate::CUnhandledOutput::CBytes> pUnhandled = fg_Construct(m_pUnhandledOutput, Output.f_GetLen());
+				NConcurrency::g_Dispatch(ThisActor) / [pThis = m_pThis, _OutputType, Output = fg_Move(Output), ToLog = m_ToLog, LogName = m_LogName, pUnhandled = fg_Move(pUnhandled)]
+					() mutable
 					{
 						auto &Internal = *pThis->mp_pInternal;
 						pThis->fp_FilterOutput(_OutputType, Output);
@@ -531,13 +531,25 @@ namespace NMib::NProcess
 						}
 
 						if (Internal.m_fOnOutput)
-							Internal.m_fOnOutput.f_CallDiscard(_OutputType, Output);
+							fs_KeepUnhandledUntilDone(Internal.m_fOnOutput(_OutputType, Output), fg_Move(pUnhandled));
 					}
 					> NConcurrency::g_DiscardResult
 				;
 			}
 
+			// The output counts as unhandled from its read until the future of its callback has completed, also when the callback failed or its
+			// actor is gone, as nothing is left to handle it then. The count ends where the future completes, without a call back to this actor.
+			static void fs_KeepUnhandledUntilDone(NConcurrency::TCFuture<void> &&_Future, NStorage::TCSharedPointer<NPrivate::CUnhandledOutput::CBytes> &&_pUnhandled)
+			{
+				fg_Move(_Future) > NConcurrency::g_DirectResult / [pUnhandled = fg_Move(_pUnhandled)](NConcurrency::TCAsyncResult<void> &&_Result)
+					{
+						pUnhandled->f_Handled();
+					}
+				;
+			}
+
 			NStorage::CIntrusiveRefCount m_RefCount;
+			NStorage::TCSharedPointer<NPrivate::CUnhandledOutput> m_pUnhandledOutput; // Counts the output from its read until its callbacks have completed
 			ELogFlag m_ToLog = ELogFlag_None;
 			NStr::CStr m_LogName;
 			NStr::CStr m_OutputBuffers[EProcessLaunchOutputType_Max];
@@ -553,6 +565,10 @@ namespace NMib::NProcess
 		pState->m_ThisWeak = fg_ThisActor(this);
 		pState->m_pThis = this;
 		pState->m_ToLog = Launch.m_ToLog;
+
+		// With the default limit, an output callback that waits synchronously for a stdin send to this actor would deadlock, but actors are never
+		// called synchronously
+		pState->m_pUnhandledOutput = fg_Construct(Launch.m_Params.m_MaxUnhandledOutputBytes);
 
 		if (Launch.m_ToLog & ELogFlag_All)
 		{
@@ -743,7 +759,8 @@ namespace NMib::NProcess
 			}
 #endif
 
-			Internal.m_pProcessLaunch = fg_Construct(Params, Launch.m_DestructFlags);
+			CProcessLaunch ProcessLaunch(Params, Launch.m_DestructFlags, pState->m_pUnhandledOutput);
+			Internal.m_pProcessLaunch = fg_Construct(fg_Move(ProcessLaunch));
 			co_return NConcurrency::g_ActorSubscription / [this]() -> NConcurrency::TCFuture<void>
 				{
 					auto &Internal = *mp_pInternal;
@@ -860,9 +877,14 @@ namespace NMib::NProcess
 #ifdef DPlatformFamily_Windows
 			co_return DMibErrorInstance("Signal is not supported on Windows");
 #else
-			auto ProcessId = Internal.m_pProcessLaunch->f_GetProcessID();
-			if (kill(ProcessId, _Signal))
-				co_return DMibErrorInstance(NMib::NPlatform::fg_FormatErrno(NMib::NStr::CStr::CFormat("kill({}, {})") << ProcessId << _Signal, errno));
+			try
+			{
+				Internal.m_pProcessLaunch->f_Signal(_Signal);
+			}
+			catch (NException::CException const &)
+			{
+				co_return NException::fg_CurrentException();
+			}
 #endif
 		}
 

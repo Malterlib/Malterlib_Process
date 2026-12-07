@@ -15,6 +15,8 @@
 
 #include <Mib/Process/ProcessLaunch>
 
+#include "../Malterlib_Process_ProcessLaunchUnhandledOutput.h"
+
 namespace NMib::NProcess::NPlatform
 {
 	static_assert(sizeof(pid_t) <= sizeof(umint));
@@ -39,7 +41,7 @@ namespace NMib::NProcess::NPlatform
 		CPOSIXLaunchContext();
 		~CPOSIXLaunchContext();
 
-		bool f_Open(CProcessLaunchParams const &_Params);
+		bool f_Open(CProcessLaunchParams const &_Params, NStorage::TCSharedPointer<NPrivate::CUnhandledOutput> &&_pUnhandledOutput);
 
 		bool f_RedirectStdInWrite(int &_Pipe, NMib::NStr::CStr &_Errors);
 
@@ -53,6 +55,8 @@ namespace NMib::NProcess::NPlatform
 		fp64 f_GetRunningTime();
 		umint f_GetID();
 		bool f_TerminateTree(NStr::CStr &o_Errors);
+		bool f_Signal(int _Signal, bool _bGroup, NStr::CStr &o_Errors);
+		void f_ReadTerminatedTreeOutput();
 #ifdef DPlatformFamily_macOS
 		task_t f_MachTask();
 #endif
@@ -71,6 +75,12 @@ namespace NMib::NProcess::NPlatform
 		DIfRefCountDebugging(NStorage::CRefCountDebugReference m_DebugSelfThreadRef);
 
 	private:
+		struct CPendingSignal
+		{
+			int m_Signal = 0;
+			bool m_bGroup = false;
+		};
+
 		using NThread::CThread::f_Start;
 
 		void fp_OnLaunched(NMib::NStr::CStr const &_Error, void *_pProcess, bool _bSuccess);
@@ -86,6 +96,16 @@ namespace NMib::NProcess::NPlatform
 		NStr::CStr fp_SendStdIn(void const *_pData, umint _nBytes);
 		void fp_ReportStdInErrors(bool _bLast);
 		void fp_RedirectOutput(bool _bWaitForEOF);
+		bool fp_SignalLocked(int _Signal, bool _bGroup, NStr::CStr &o_Errors);
+		NStr::CStr fp_SendPendingSignals();
+		bool fp_IsOutputPaused();
+		bool fp_ShouldPauseOutput();
+		auto fp_CountUnhandled(umint _nBytes) -> NStorage::TCSharedPointer<NPrivate::CUnhandledOutput::CBytes>;
+		static umint fsp_PipeOutputBytes(int _FileDes);
+		static bool fsp_PipeHasOutput(int _FileDes);
+		static bool fsp_PipeHasEnded(int _FileDes);
+		void fp_Wakeup();
+		void fp_DrainWakeupPipe();
 		void fp_UpdateOverallStats
 			(
 				rusage const &_RUsage
@@ -100,14 +120,25 @@ namespace NMib::NProcess::NPlatform
 		NTime::CStopwatch mp_TimeSinceStart;
 
 		NMib::NProcess::CProcessLaunchParams mp_LastLaunchOptions;
+		NStorage::TCSharedPointer<NPrivate::CUnhandledOutput> mp_pUnhandledOutput; // Counts the output until its consumer has handled it, if the consumer can hold it
+
 		NAtomic::TCAtomic<pid_t> mp_ProcessID;
 		NThread::CMutual mp_NeedTerminationLock;
 		NMib::NProcess::EProcessLaunchCloseFlag mp_NeedTermination;
 		bool mp_bNeedWait;
 		bool mp_bClosed;
+		bool mp_bCloseRequested = false;                        // f_Close has been called, as opposed to a launch that isn't threaded
+		bool mp_bOutputWithoutPausing = false;                  // The output is read without waiting for the consumer
+		bool mp_bTreeTerminated = false;                        // The launch thread has yet to measure the output that the terminated tree left
+		umint mp_nOutputBytesWithoutPausing = 0;                // Read without waiting for the consumer; only used on the launch thread
+		bool mp_bStdErrFirst = false;                           // The read of the output starts with stderr, as stdout paused it last; only used on the launch thread
+		bool mp_bOutputPaused = false;                          // The launch thread has stopped reading because of the paused output; only used on the launch thread
 		bool mp_bStarted;
 		NAtomic::TCAtomic<uint32> mp_bOverallStatsAvailable;
-		NAtomic::TCAtomic<uint32> mp_bReaped; // Once the process is reaped its ID can be given to another process
+		NAtomic::TCAtomic<uint32> mp_bReaped;                   // Once the process is reaped its ID can be given to another process
+		NThread::CMutual mp_ReapLock;                           // Held while the process is reaped, signaled by f_Signal or f_TerminateTree, and while its ID is published
+		bool mp_bProcessIDPublished = false;                    // Under mp_ReapLock; signals before it wait in mp_PendingSignals
+		NContainer::TCVector<CPendingSignal> mp_PendingSignals; // Under mp_ReapLock
 
 		CSharedLimiter mp_pCPULimiter;
 
