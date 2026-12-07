@@ -85,7 +85,7 @@ namespace NMib::NProcess
 			NStr::CStr m_Error;
 		};
 
-		CInternal(CStdInActor *_pThis);
+		CInternal(DMibOwnActor CStdInActor *_pThis);
 
 		NConcurrency::TCActor<NConcurrency::CSeparateThreadActor> const &f_GetStdOutActor();
 
@@ -95,7 +95,7 @@ namespace NMib::NProcess
 		void f_HandleBufferedStdInBinary();
 		static void fs_StdOutput(NConcurrency::TCActor<NConcurrency::CSeparateThreadActor> const &_StdOutActor, NStr::CStr const &_String);
 
-		CStdInActor *m_pThis;
+		DMibOwnActor CStdInActor *m_pThis;
 		NContainer::TCSet<NStorage::TCSharedPointer<CSubscription, NStorage::CSupportWeakTag>> m_Subscriptions;
 
 		NStorage::TCSharedPointer<CSubscription, NStorage::CSupportWeakTag> m_pReadSubscription;
