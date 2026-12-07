@@ -2518,7 +2518,7 @@ namespace NMib::NProcess::NPlatform
 		{
 			if (!mp_LastLaunchOptions.m_fOnOutputBinary)
 			{
-				fp_OnOutput(_OutputType, NStr::CStr((ch8 const *)_pData, _Size));
+				fp_OnOutput(_OutputType, NStr::CStr(NStr::CAllowNUL(), (ch8 const *)_pData, _Size));
 				return;
 			}
 

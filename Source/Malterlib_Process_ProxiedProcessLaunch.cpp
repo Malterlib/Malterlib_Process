@@ -1485,7 +1485,7 @@ namespace NMib::NProcess
 				}
 			;
 
-			// Text output drops a read that starts with NUL, so stdout and stderr are sent as read
+			// Stdout and stderr are sent as read
 			Params.m_fOnOutputBinary = [pState](EProcessLaunchOutputType _OutputType, NContainer::CIOByteVector const &_Output)
 				{
 					pState->f_SendStdOutput(_OutputType, NStr::CStr(NStr::CAllowNUL(), (ch8 const *)_Output.f_GetArray(), _Output.f_GetLen()));
