@@ -1687,6 +1687,9 @@ namespace NMib::NProcess::NPlatform
 
 				fp_RedirectOutput(false);
 
+				if (mp_bStdInErrorsPending.f_Load())
+					fp_ReportStdInErrors(false);
+
 				// You have to get proc info before wait4 as the zombie process will be invalid after it
 #ifdef DPlatformFamily_macOS
 				bool bTaskInfoValid = true;
@@ -1859,6 +1862,7 @@ namespace NMib::NProcess::NPlatform
 		if (mp_StderrRead != -1)
 			fcntl(mp_StderrRead, F_SETFL, 0);*/
 		fp_RedirectOutput(bExited);
+		fp_ReportStdInErrors(true);
 
 		if (bExited)
 		{
@@ -2053,13 +2057,92 @@ namespace NMib::NProcess::NPlatform
 		return (f_GetState() == NThread::EThreadState_Running);
 	}
 
-	void CPOSIXLaunchContext::f_SendText(NStr::CStrIO const &_Text)
+	// A short write can leave part of the input unsent. Keep the pipe lock across retries so concurrent sends cannot interleave.
+	// Cancellation and a closed pipe both end the write quietly. Queue other errors for the launch thread while the queue is open.
+	// The writer never invokes output callbacks directly.
+	NStr::CStr CPOSIXLaunchContext::fp_SendStdIn(void const *_pData, umint _nBytes)
 	{
-		DMibLock(mp_PipeLock);
-		if (mp_StdinWrite == -1)
-			return;
+		int ErrNo = 0;
+		{
+			DMibLock(mp_PipeLock);
+			if (mp_StdinWrite == -1)
+				return {};
 
-		write(mp_StdinWrite, _Text.f_GetStr(), _Text.f_GetLen());
+			uint8 const *pData = (uint8 const *)_pData;
+			while (_nBytes)
+			{
+				ssize_t nWritten = write(mp_StdinWrite, pData, _nBytes);
+				if (nWritten < 0)
+				{
+					int WriteErrNo = errno;
+					if (WriteErrNo == EINTR)
+						continue;
+
+					if (WriteErrNo == EAGAIN || WriteErrNo == EWOULDBLOCK)
+					{
+						pollfd ToPoll = {};
+						ToPoll.fd = mp_StdinWrite;
+						ToPoll.events = POLLOUT;
+						if (poll(&ToPoll, 1, -1) == -1)
+						{
+							int PollErrNo = errno;
+							if (PollErrNo != EINTR)
+							{
+								ErrNo = PollErrNo;
+								break;
+							}
+						}
+						continue;
+					}
+
+					if (WriteErrNo != EPIPE)
+						ErrNo = WriteErrNo;
+					break;
+				}
+
+				pData += nWritten;
+				_nBytes -= umint(nWritten);
+			}
+		}
+
+		if (!ErrNo)
+			return {};
+
+		NStr::CStr Error = NMib::NPlatform::fg_FormatErrno("a pipe operation while sending input to the child", ErrNo);
+		{
+			DMibLock(mp_StdInErrorLock);
+
+			// After the last report, only the sender can receive a write error.
+			if (!mp_bStdInErrorsReported)
+			{
+				mp_StdInErrors += Error + "\n";
+				mp_bStdInErrorsPending.f_Store(true);
+				ch8 Temp = 0;
+				write(mp_WakeupPipeWrite, &Temp, sizeof(Temp));
+			}
+		}
+
+		return Error;
+	}
+
+	void CPOSIXLaunchContext::fp_ReportStdInErrors(bool _bLast)
+	{
+		NStr::CStr Errors;
+		{
+			DMibLock(mp_StdInErrorLock);
+			mp_bStdInErrorsPending.f_Store(false);
+			fg_Swap(Errors, mp_StdInErrors);
+			if (_bLast)
+				mp_bStdInErrorsReported = true;
+		}
+
+		if (!Errors.f_IsEmpty())
+			fp_OnOutput(EProcessLaunchOutputType_GeneralError, Errors);
+	}
+
+	NStr::CStr CPOSIXLaunchContext::f_SendText(NStr::CStrIO const &_Text)
+	{
+		return fp_SendStdIn(_Text.f_GetStr(), _Text.f_GetLen());
 	}
 
 	void CPOSIXLaunchContext::f_CloseStdIn()
@@ -2071,13 +2154,9 @@ namespace NMib::NProcess::NPlatform
 		fp_DestroyPipe(mp_StdinWrite);
 	}
 
-	void CPOSIXLaunchContext::f_SendBinary(NContainer::CIOByteVector const &_Data)
+	NStr::CStr CPOSIXLaunchContext::f_SendBinary(NContainer::CIOByteVector const &_Data)
 	{
-		DMibLock(mp_PipeLock);
-		if (mp_StdinWrite == -1)
-			return;
-
-		write(mp_StdinWrite, _Data.f_GetArray(), _Data.f_GetLen());
+		return fp_SendStdIn(_Data.f_GetArray(), _Data.f_GetLen());
 	}
 
 	fp64 CPOSIXLaunchContext::f_GetRunningTime()
@@ -2161,10 +2240,10 @@ bool NMib::NProcess::NPlatform::fg_ProcessLaunch_IsRunning(void *_pLaunch)
 	return pLaunch->f_IsRunning();
 }
 
-void NMib::NProcess::NPlatform::fg_ProcessLaunch_SendStdIn(void *_pLaunch, NMib::NStr::CStrIO const &_Data)
+NMib::NStr::CStr NMib::NProcess::NPlatform::fg_ProcessLaunch_SendStdIn(void *_pLaunch, NMib::NStr::CStrIO const &_Data)
 {
 	NPlatform::CPOSIXLaunchContext *pLaunch = fg_AutoStaticCast(_pLaunch);
-	pLaunch->f_SendText(_Data);
+	return pLaunch->f_SendText(_Data);
 }
 
 void NMib::NProcess::NPlatform::fg_ProcessLaunch_CloseStdIn(void *_pLaunch)
@@ -2173,10 +2252,10 @@ void NMib::NProcess::NPlatform::fg_ProcessLaunch_CloseStdIn(void *_pLaunch)
 	pLaunch->f_CloseStdIn();
 }
 
-void NMib::NProcess::NPlatform::fg_ProcessLaunch_SendStdInBinary(void *_pLaunch, NContainer::CIOByteVector const &_Data)
+NMib::NStr::CStr NMib::NProcess::NPlatform::fg_ProcessLaunch_SendStdInBinary(void *_pLaunch, NContainer::CIOByteVector const &_Data)
 {
 	NPlatform::CPOSIXLaunchContext *pLaunch = fg_AutoStaticCast(_pLaunch);
-	pLaunch->f_SendBinary(_Data);
+	return pLaunch->f_SendBinary(_Data);
 }
 
 fp64 NMib::NProcess::NPlatform::fg_ProcessLaunch_GetRunningTime(void *_pLaunch)

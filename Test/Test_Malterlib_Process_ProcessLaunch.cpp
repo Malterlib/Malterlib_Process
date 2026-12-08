@@ -11,11 +11,41 @@
 
 #include "MalterlibBuild.h"
 
+#ifndef DPlatformFamily_Windows
+#	include <sys/stat.h>
+#	include <fcntl.h>
+#	include <poll.h>
+#	include <pthread.h>
+#	include <signal.h>
+#	include <unistd.h>
+#endif
+
 namespace
 {
 	using namespace NMib::NTest;
 	using namespace NMib::NTime;
 	using namespace NMib::NAtomic;
+
+#ifndef DPlatformFamily_Windows
+	TCAtomic<bool> g_bStdInWriteInterrupted;
+	int g_StdInWriteInterruptedPipe[2] = {-1, -1}; // The signal handler wakes the test through this pipe.
+
+	void fg_OnStdInWriteInterrupt(int _Signal)
+	{
+		g_bStdInWriteInterrupted.f_Store(true);
+
+		if (write(g_StdInWriteInterruptedPipe[1], "x", 1) != 1)
+			return;
+	}
+
+	bool fg_WaitForInput(int _FileDes, fp64 _Timeout)
+	{
+		pollfd ToPoll = {};
+		ToPoll.fd = _FileDes;
+		ToPoll.events = POLLIN;
+		return poll(&ToPoll, 1, int((_Timeout * fp64(1000.0)).f_ToIntRound())) == 1;
+	}
+#endif
 
 	enum EExitResult
 	{
@@ -125,6 +155,8 @@ namespace
 
 		template <EProxyType tf_ProxyType>
 		void f_TestTextOutputStartingWithNUL();
+
+		void f_TestInterruptedStdInWrite();
 
 		template <EProxyType tf_ProxyType>
 		void f_TestWebLaunch();
@@ -1697,6 +1729,237 @@ namespace
 		};
 	}
 
+	void CProcessLaunch_Tests::f_TestInterruptedStdInWrite()
+	{
+		DMibTestSuite("Interrupted StdIn Write")
+		{
+			using namespace NMib::NStr;
+
+			constexpr umint c_nInputBytes = 1024 * 1024;
+			constexpr fp64 c_Timeout = 60.0;
+
+			if (fg_TestReportFlags() & ETestReportFlag_ProcessRecursive)
+			{
+#ifndef DPlatformFamily_Windows
+				// Leave stdin unread until the parent confirms that the signal handler ran.
+				CStr SyncDirectory = NMib::fg_GetSys()->f_GetEnvironmentVariable("MibTestInterruptedStdInDirectory");
+
+				if (!fg_WaitForInput(0, c_Timeout))
+				{
+					NMib::NTest::fg_TestSetReturnValue(98);
+					return;
+				}
+
+				int ReadyFifo = open((SyncDirectory / "Ready").f_GetStr(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+				bool bReady = ReadyFifo != -1 && write(ReadyFifo, "\n", 1) == 1;
+				if (ReadyFifo != -1)
+					close(ReadyFifo);
+
+				int ContinueFifo = open((SyncDirectory / "Continue").f_GetStr(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+				bool bContinue = bReady && ContinueFifo != -1 && fg_WaitForInput(ContinueFifo, c_Timeout);
+				if (ContinueFifo != -1)
+					close(ContinueFifo);
+
+				if (!bContinue)
+				{
+					NMib::NTest::fg_TestSetReturnValue(97);
+					return;
+				}
+#endif
+
+				NMib::NThread::CMutual Lock;
+				umint nInput = 0;
+				NMib::NThread::CEvent EndOfFileEvent;
+
+				NMib::NProcess::CStdInReaderParams Params = NMib::NProcess::CStdInReaderParams::fs_CreateBinary
+					(
+						[&](NMib::NProcess::EStdInReaderOutputType _Type, NMib::NContainer::CIOByteVector const &_Input, NMib::NStr::CStr const &_Error)
+						{
+							DMibLock(Lock);
+							if (_Type == NMib::NProcess::EStdInReaderOutputType_StdIn)
+								nInput += _Input.f_GetLen();
+							else if (_Type == NMib::NProcess::EStdInReaderOutputType_EndOfFile)
+								EndOfFileEvent.f_SetSignaled();
+							else
+								DMibConErrOut("StdIn error: {}\n", _Error);
+						}
+					)
+				;
+
+				NMib::NProcess::CStdInReader Reader(NMib::fg_Move(Params));
+
+				if (EndOfFileEvent.f_WaitTimeout(c_Timeout))
+				{
+					NMib::NTest::fg_TestSetReturnValue(99);
+					return;
+				}
+
+				DMibLock(Lock);
+				DMibConOut("{}", nInput);
+				NMib::NTest::fg_TestSetReturnValue(m_ExitCode.f_Get());
+				return;
+			}
+
+			struct CState
+			{
+				NMib::NThread::CMutual m_Lock;
+				NMib::NThread::CEvent m_LaunchedEvent;
+				NMib::NThread::CEvent m_ExitedEvent;
+				NMib::NStr::CStr m_StdOut;
+				NMib::NStr::CStr m_Errors;
+				uint32 m_ExitCode = 66;
+			};
+
+			NMib::NStorage::TCSharedPointer<CState> pState = NMib::fg_Construct();
+
+			NMib::NStr::CStr Input;
+			for (umint iByte = 0; iByte < c_nInputBytes; ++iByte)
+				Input += "x";
+
+			NMib::NProcess::CProcessLaunchParams Params = f_GetLaunchParams(fg_TestGetCurrentPath(), "");
+			Params.m_Parameters = fs_GetTestPath(fg_TestGetCurrentPath(), "", "Null");
+			Params.m_bThreaded = true;
+			Params.m_fOnStateChange = [pState](NMib::NProcess::CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)
+				{
+					DMibLock(pState->m_Lock);
+					switch (_State.f_GetTypeID())
+					{
+					case NMib::NProcess::EProcessLaunchState_Launched:
+						{
+							pState->m_LaunchedEvent.f_SetSignaled();
+						}
+						break;
+					case NMib::NProcess::EProcessLaunchState_Exited:
+						{
+							pState->m_ExitCode = _State.f_Get<NMib::NProcess::EProcessLaunchState_Exited>();
+							pState->m_ExitedEvent.f_SetSignaled();
+						}
+						break;
+					case NMib::NProcess::EProcessLaunchState_LaunchFailed:
+						{
+							pState->m_Errors += _State.f_Get<NMib::NProcess::EProcessLaunchState_LaunchFailed>();
+							pState->m_LaunchedEvent.f_SetSignaled();
+							pState->m_ExitedEvent.f_SetSignaled();
+						}
+						break;
+					}
+				}
+			;
+
+			Params.m_fOnOutput = [pState](NMib::NProcess::EProcessLaunchOutputType _OutputType, NMib::NStr::CStr const &_Output)
+				{
+					DMibLock(pState->m_Lock);
+					if (_OutputType == NMib::NProcess::EProcessLaunchOutputType_StdOut)
+						pState->m_StdOut += _Output;
+					else
+						pState->m_Errors += _Output;
+				}
+			;
+
+#ifndef DPlatformFamily_Windows
+			CStr SyncDirectory = NMib::NFile::CFile::fs_GetProgramDirectory() / ("TestProcess_{}"_f << NMib::NFile::CFile::fs_MakeNiceFilename(fg_TestGetCurrentPath()));
+			if (NMib::NFile::CFile::fs_FileExists(SyncDirectory, NMib::NFile::EFileAttrib_Directory))
+				NMib::NFile::CFile::fs_DeleteDirectoryRecursive(SyncDirectory, true);
+			NMib::NFile::CFile::fs_CreateDirectory(SyncDirectory);
+			fg_TestAddCleanupPath(SyncDirectory);
+			Params.m_Environment["MibTestInterruptedStdInDirectory"] = SyncDirectory;
+
+			// Keep both ends open so the child can connect without waiting and a signal sent before the child opens its end stays buffered.
+			int ReadyFifo = -1;
+			int ContinueFifo = -1;
+			auto CloseFifos = NMib::g_OnScopeExit / [&]
+				{
+					if (ReadyFifo != -1)
+						close(ReadyFifo);
+					if (ContinueFifo != -1)
+						close(ContinueFifo);
+				}
+			;
+			auto fCreateFifo = [&](CStr const &_Name) -> int
+				{
+					CStr Path = SyncDirectory / _Name;
+					if (mkfifo(Path.f_GetStr(), 0600) != 0)
+						return -1;
+
+					return open(Path.f_GetStr(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+				}
+			;
+			ReadyFifo = fCreateFifo("Ready");
+			ContinueFifo = fCreateFifo("Continue");
+			DMibAssert(ReadyFifo, !=, -1);
+			DMibAssert(ContinueFifo, !=, -1);
+
+			DMibAssert(pipe(g_StdInWriteInterruptedPipe), ==, 0);
+			auto CloseInterruptedPipe = NMib::g_OnScopeExit / [&]
+				{
+					close(NMib::fg_Exchange(g_StdInWriteInterruptedPipe[0], -1));
+					close(NMib::fg_Exchange(g_StdInWriteInterruptedPipe[1], -1));
+				}
+			;
+
+			g_bStdInWriteInterrupted.f_Store(false);
+			struct sigaction Interrupt = {};
+			Interrupt.sa_handler = &fg_OnStdInWriteInterrupt;
+			sigemptyset(&Interrupt.sa_mask);
+			struct sigaction PreviousInterrupt = {};
+			DMibAssert(sigaction(SIGUSR2, &Interrupt, &PreviousInterrupt), ==, 0);
+			auto RestoreInterrupt = NMib::g_OnScopeExit / [&]
+				{
+					DMibExpect(sigaction(SIGUSR2, &PreviousInterrupt, nullptr), ==, 0);
+				}
+			;
+
+			NMib::NThread::CEvent SenderStartedEvent;
+			pthread_t SenderThread = {};
+#endif
+
+			{
+				auto pLaunch = f_CreateLaunch<false>(Params, NMib::NProcess::EProcessLaunchCloseFlag_TerminateProcessTree);
+
+				DMibExpectFalse(pState->m_LaunchedEvent.f_WaitTimeout(c_Timeout));
+
+				auto pSender = NMib::NThread::CThreadObject::fs_StartThread
+					(
+						[&](NMib::NThread::CThreadObject *_pThread) -> aint
+						{
+#ifndef DPlatformFamily_Windows
+							SenderThread = pthread_self();
+							SenderStartedEvent.f_SetSignaled();
+#endif
+							pLaunch->f_SendStdIn(Input);
+							pLaunch->f_CloseStdIn();
+							return 0;
+						}
+						, "StdIn sender"
+					)
+				;
+
+#ifndef DPlatformFamily_Windows
+				// Wait for the child to confirm that input reached the pipe before signaling the sender.
+				DMibExpectTrue(fg_WaitForInput(ReadyFifo, c_Timeout));
+
+				DMibExpectFalse(SenderStartedEvent.f_WaitTimeout(c_Timeout));
+				DMibExpect(pthread_kill(SenderThread, SIGUSR2), ==, 0);
+
+				DMibExpectTrue(fg_WaitForInput(g_StdInWriteInterruptedPipe[0], c_Timeout));
+				DMibExpectTrue(g_bStdInWriteInterrupted.f_Load());
+				DMibExpect(write(ContinueFifo, "\n", 1), ==, 1);
+#endif
+
+				pSender->f_Stop(true);
+
+				DMibExpectFalse(pState->m_ExitedEvent.f_WaitTimeout(c_Timeout));
+			}
+
+			CStr ExpectedStdOut = "{}"_f << c_nInputBytes;
+
+			DMibLock(pState->m_Lock);
+			DMibExpect(pState->m_Errors, ==, "");
+			DMibExpect(pState->m_StdOut, ==, ExpectedStdOut);
+			DMibExpect(pState->m_ExitCode, ==, m_ExitCode.f_Get());
+		};
+	}
+
 	template <EProxyType tf_ProxyType>
 	void CProcessLaunch_Tests::f_TestWebLaunch()
 	{
@@ -2283,6 +2546,8 @@ namespace
 			f_TestStdOut<tf_ProxyType>();
 			f_TestBinaryOutput<tf_ProxyType>();
 			f_TestTextOutputStartingWithNUL<tf_ProxyType>();
+			if (tf_ProxyType == EProxyType_None)
+				f_TestInterruptedStdInWrite();
 			f_TestSimpleURLLaunch<tf_ProxyType>();
 
 			if (tf_ProxyType != EProxyType_None)

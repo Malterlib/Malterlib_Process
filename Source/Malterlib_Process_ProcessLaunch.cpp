@@ -287,10 +287,17 @@ namespace NMib::NProcess
 		return NPlatform::fg_ProcessLaunch_IsRunning(mp_pProcessLaunch);
 	}
 
+	// A closed stdin pipe ends the write quietly. The launch thread accepts other write errors for general error output until its final report.
 	void CProcessLaunch::f_SendStdIn(NMib::NStr::CStrIO const &_Data) const
 	{
+		fp_SendStdIn(_Data);
+	}
+
+	// The actor also needs the error to fail the sender's future, even if the launch thread has finished reporting errors.
+	NStr::CStr CProcessLaunch::fp_SendStdIn(NMib::NStr::CStrIO const &_Data) const
+	{
 		fp_CheckOpen();
-		NPlatform::fg_ProcessLaunch_SendStdIn(mp_pProcessLaunch, _Data);
+		return NPlatform::fg_ProcessLaunch_SendStdIn(mp_pProcessLaunch, _Data);
 	}
 
 	void CProcessLaunch::f_CloseStdIn() const
@@ -299,10 +306,16 @@ namespace NMib::NProcess
 		NPlatform::fg_ProcessLaunch_CloseStdIn(mp_pProcessLaunch);
 	}
 
+	// As with f_SendStdIn, write errors that occur after the final report are discarded.
 	void CProcessLaunch::f_SendStdInBinary(NContainer::CIOByteVector const &_Data) const
 	{
+		fp_SendStdInBinary(_Data);
+	}
+
+	NStr::CStr CProcessLaunch::fp_SendStdInBinary(NContainer::CIOByteVector const &_Data) const
+	{
 		fp_CheckOpen();
-		NPlatform::fg_ProcessLaunch_SendStdInBinary(mp_pProcessLaunch, _Data);
+		return NPlatform::fg_ProcessLaunch_SendStdInBinary(mp_pProcessLaunch, _Data);
 	}
 
 	fp64 CProcessLaunch::f_GetRunningTime() const

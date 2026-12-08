@@ -348,9 +348,9 @@ namespace NMib::NProcess::NPlatform
 			void f_Cancel();
 			fp64 f_GetRunningTime();
 			bool f_IsRunning();
-			bool f_SendText(NStr::CStrIO const &_Data);
+			NStr::CStr f_SendText(NStr::CStrIO const &_Data);
 			void f_CloseStdIn();
-			void f_SendBinary(NContainer::CIOByteVector const &_Data);
+			NStr::CStr f_SendBinary(NContainer::CIOByteVector const &_Data);
 			void f_StopProcess();
 			void f_TerminateTree(NStr::CStr &o_Log);
 			umint f_GetID() const;
@@ -367,6 +367,7 @@ namespace NMib::NProcess::NPlatform
 		private:
 			static void WINAPI fsp_StdOutReadFinished(DWORD _ErrorCode, DWORD _nBytesTransferred, LPOVERLAPPED _pOverlapped);
 			static void WINAPI fsp_StdErrReadFinished(DWORD _ErrorCode, DWORD _nBytesTransferred, LPOVERLAPPED _pOverlapped);
+			static void WINAPI fsp_WakeLaunchThread(ULONG_PTR _Parameter);
 
 			HANDLE mp_pEvent; // Win32 auto-reset event; waited together with the process handle
 
@@ -390,6 +391,9 @@ namespace NMib::NProcess::NPlatform
 			int fp_RedirectStdout();
 			int fp_RedirectStderr();
 			void fp_DestroyHandle(HANDLE &_pHandle);
+			NStr::CStr fp_SendStdIn(void const *_pData, umint _nBytes);
+			void fp_QueueStdInError(NStr::CStr const &_Error);
+			void fp_ReportStdInErrors(bool _bLast);
 			void fp_ClearSandbox();
 			void fp_TerminateSandbox(NStr::CStr &_Output);
 			void fp_Close();
@@ -431,6 +435,13 @@ namespace NMib::NProcess::NPlatform
 
 			NStorage::TCOptional<PROCESS_MEMORY_COUNTERS_EX> mp_OverallStats_Memory;
 			NStorage::TCOptional<COverallExecution> mp_OverallStats_Execution;
+
+			NThread::CMutual mp_StdInErrorLock;
+			NStr::CStr mp_StdInErrors;             // The launch thread delivers these errors alongside other output.
+			HANDLE mp_pLaunchThread = nullptr;     // An APC wakes this thread to report stdin errors.
+			NAtomic::TCAtomic<bool> mp_bStdInErrorsPending;
+			bool mp_bStdInErrorsReported = false;  // Once set, the launch thread accepts no more stdin errors.
+			bool mp_bStdinWriteOverlapped = false; // mp_PipeLock protects the mode of the named pipe used for elevated launches.
 		};
 
 		HANDLE CConsoleRedirector::f_GetChildProcess() const
@@ -1280,6 +1291,7 @@ namespace NMib::NProcess::NPlatform
 					{
 						DMibLock(mp_PipeLock);
 						mp_pStdinWrite = pStdInPipe;
+						mp_bStdinWriteOverlapped = true;
 						pStdInPipe = nullptr;
 					}
 				}
@@ -2330,6 +2342,13 @@ namespace NMib::NProcess::NPlatform
 			}
 			fp_OnLaunched(Errors, mp_pChildProcess, true);
 
+			{
+				// If duplication fails, the launch thread can still check for errors when the wait times out.
+				DMibLock(mp_StdInErrorLock);
+				if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mp_pLaunchThread, THREAD_SET_CONTEXT, FALSE, 0))
+					mp_pLaunchThread = nullptr;
+			}
+
 			HANDLE WaitForHandles[4];
 			WaitForHandles[0] = mp_pChildProcess;
 			WaitForHandles[1] = mp_pEvent;
@@ -2345,6 +2364,9 @@ namespace NMib::NProcess::NPlatform
 			while (true)
 			{
 				DWORD Object = WaitForMultipleObjectsEx(2, WaitForHandles, false, 10000, true);
+
+				if (mp_bStdInErrorsPending.f_Load())
+					fp_ReportStdInErrors(false);
 
 				if (Object == WAIT_IO_COMPLETION)
 				{
@@ -2434,6 +2456,8 @@ namespace NMib::NProcess::NPlatform
 			// Wait for cancellation
 			while (SleepEx(0, true) == WAIT_IO_COMPLETION)
 				;
+
+			fp_ReportStdInErrors(true);
 
 			if (bExited)
 			{
@@ -3139,24 +3163,141 @@ namespace NMib::NProcess::NPlatform
 			return (f_GetState() == NThread::EThreadState_Running);
 		}
 
-		bool CConsoleRedirector::f_SendText(NStr::CStrIO const &_Data)
+		// Queue write errors for the launch thread while the queue is open. The writer never invokes output callbacks directly.
+		// Process exit does not cancel a Windows pipe write. A descendant that holds stdin open without reading can leave the writer
+		// holding mp_PipeLock and prevent shutdown.
+		NStr::CStr CConsoleRedirector::fp_SendStdIn(void const *_pData, umint _nBytes)
 		{
-			DMibLock(mp_PipeLock);
-			if (!mp_pStdinWrite)
-				return FALSE;
+			NStr::CStr Error;
+			{
+				DMibLock(mp_PipeLock);
+				if (!mp_pStdinWrite)
+					return {};
 
-			if (::GetFileType(mp_pStdinWrite) == FILE_TYPE_CHAR)
-			{
-				DWORD nWritten;
-				NStr::CWStrIO Output = _Data;
-				return ::WriteConsoleW(mp_pStdinWrite, Output.f_GetStr(), Output.f_GetLen(), &nWritten, nullptr);
+				OVERLAPPED Overlapped = {};
+				auto CloseEvent = fg_OnScopeExit
+					(
+						[&]
+						{
+							if (Overlapped.hEvent)
+								CloseHandle(Overlapped.hEvent);
+						}
+					)
+				;
+
+				if (mp_bStdinWriteOverlapped)
+				{
+					Overlapped.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+					if (!Overlapped.hEvent)
+						Error = NStr::CStr::CFormat("CreateEvent failed while preparing to write to stdin: {}") << NMib::NPlatform::fg_Win32_GetLastErrorStr(::GetLastError());
+				}
+
+				uint8 const *pData = (uint8 const *)_pData;
+				while (_nBytes && Error.f_IsEmpty())
+				{
+					DWORD nWritten = 0;
+					DWORD nToWrite = DWORD(fg_Min(_nBytes, umint(MAXDWORD)));
+					BOOL bWritten;
+					if (Overlapped.hEvent)
+					{
+						// WriteFile can return before the write completes. Wait for the final byte count before advancing the buffer.
+						bWritten = ::WriteFile(mp_pStdinWrite, pData, nToWrite, nullptr, &Overlapped);
+						if (bWritten || ::GetLastError() == ERROR_IO_PENDING)
+							bWritten = ::GetOverlappedResult(mp_pStdinWrite, &Overlapped, &nWritten, TRUE);
+					}
+					else
+						bWritten = ::WriteFile(mp_pStdinWrite, pData, nToWrite, &nWritten, nullptr);
+
+					if (!bWritten)
+					{
+						DWORD OsError = ::GetLastError();
+						if (OsError != ERROR_NO_DATA && OsError != ERROR_BROKEN_PIPE) // A closing or broken pipe ends the write quietly.
+							Error = NStr::CStr::CFormat("Could not write to the child's stdin. {}") << NMib::NPlatform::fg_Win32_GetLastErrorStr(OsError);
+						break;
+					}
+
+					if (nWritten == 0)
+					{
+						Error = "The stdin write completed without writing any bytes";
+						break;
+					}
+
+					pData += nWritten;
+					_nBytes -= nWritten;
+				}
 			}
-			else
+
+			if (!Error.f_IsEmpty())
+				fp_QueueStdInError(Error);
+
+			return Error;
+		}
+
+		void WINAPI CConsoleRedirector::fsp_WakeLaunchThread(ULONG_PTR _Parameter)
+		{
+		}
+
+		void CConsoleRedirector::fp_QueueStdInError(NStr::CStr const &_Error)
+		{
+			DMibLock(mp_StdInErrorLock);
+
+			// After the last report, only the sender can receive a write error.
+			if (mp_bStdInErrorsReported)
+				return;
+
+			mp_StdInErrors += _Error + DMibNewLine;
+			mp_bStdInErrorsPending.f_Store(true);
+
+			// The APC interrupts the alertable wait. If the APC cannot be queued, the launch thread still checks for errors when the wait
+			// returns.
+			if (mp_pLaunchThread)
+				QueueUserAPC(&CConsoleRedirector::fsp_WakeLaunchThread, mp_pLaunchThread, 0);
+		}
+
+		void CConsoleRedirector::fp_ReportStdInErrors(bool _bLast)
+		{
+			NStr::CStr Errors;
 			{
-				DWORD nWritten;
-				NStr::CStrIO Output = _Data;
-				return ::WriteFile(mp_pStdinWrite, Output.f_GetStr(), Output.f_GetLen(), &nWritten, nullptr);
+				DMibLock(mp_StdInErrorLock);
+				mp_bStdInErrorsPending.f_Store(false);
+				fg_Swap(Errors, mp_StdInErrors);
+				if (_bLast)
+				{
+					fp_DestroyHandle(mp_pLaunchThread);
+					mp_bStdInErrorsReported = true;
+				}
 			}
+
+			if (!Errors.f_IsEmpty())
+				fp_OnOutput(NMib::NProcess::EProcessLaunchOutputType_GeneralError, Errors);
+		}
+
+		NStr::CStr CConsoleRedirector::f_SendText(NStr::CStrIO const &_Data)
+		{
+			NStr::CStr Error;
+			{
+				DMibLock(mp_PipeLock);
+				if (!mp_pStdinWrite)
+					return {};
+
+				if (::GetFileType(mp_pStdinWrite) == FILE_TYPE_CHAR)
+				{
+					DWORD nWritten;
+					NStr::CWStrIO Output = _Data;
+					if (::WriteConsoleW(mp_pStdinWrite, Output.f_GetStr(), Output.f_GetLen(), &nWritten, nullptr))
+						return {};
+
+					Error = NStr::CStr::CFormat("WriteConsoleW failed while writing to the child's stdin: {}") << NMib::NPlatform::fg_Win32_GetLastErrorStr();
+				}
+			}
+
+			if (!Error.f_IsEmpty())
+			{
+				fp_QueueStdInError(Error);
+				return Error;
+			}
+
+			return fp_SendStdIn(_Data.f_GetStr(), _Data.f_GetLen());
 		}
 
 		void CConsoleRedirector::f_CloseStdIn()
@@ -3168,13 +3309,9 @@ namespace NMib::NProcess::NPlatform
 			fp_DestroyHandle(mp_pStdinWrite);
 		}
 
-		void CConsoleRedirector::f_SendBinary(NContainer::CIOByteVector const &_Data)
+		NStr::CStr CConsoleRedirector::f_SendBinary(NContainer::CIOByteVector const &_Data)
 		{
-			DMibLock(mp_PipeLock);
-			if (!mp_pStdinWrite)
-				return;
-			DWORD nWritten;
-			::WriteFile(mp_pStdinWrite, _Data.f_GetArray(), _Data.f_GetLen(), &nWritten, nullptr);
+			return fp_SendStdIn(_Data.f_GetArray(), _Data.f_GetLen());
 		}
 
 		NMib::NProcess::EProcessElevation fg_Process_GetElevation(void *_pProcess)
@@ -3275,10 +3412,10 @@ bool NMib::NProcess::NPlatform::fg_ProcessLaunch_IsRunning(void *_pLaunch)
 	return pLaunch->f_IsRunning();
 }
 
-void NMib::NProcess::NPlatform::fg_ProcessLaunch_SendStdIn(void *_pLaunch, NMib::NStr::CStrIO const &_Data)
+NMib::NStr::CStr NMib::NProcess::NPlatform::fg_ProcessLaunch_SendStdIn(void *_pLaunch, NMib::NStr::CStrIO const &_Data)
 {
 	CConsoleRedirector *pLaunch = fg_AutoStaticCast(_pLaunch);
-	pLaunch->f_SendText(_Data);
+	return pLaunch->f_SendText(_Data);
 }
 
 void NMib::NProcess::NPlatform::fg_ProcessLaunch_CloseStdIn(void *_pLaunch)
@@ -3287,10 +3424,10 @@ void NMib::NProcess::NPlatform::fg_ProcessLaunch_CloseStdIn(void *_pLaunch)
 	pLaunch->f_CloseStdIn();
 }
 
-void NMib::NProcess::NPlatform::fg_ProcessLaunch_SendStdInBinary(void *_pLaunch, NContainer::CIOByteVector const &_Data)
+NMib::NStr::CStr NMib::NProcess::NPlatform::fg_ProcessLaunch_SendStdInBinary(void *_pLaunch, NContainer::CIOByteVector const &_Data)
 {
 	CConsoleRedirector *pLaunch = fg_AutoStaticCast(_pLaunch);
-	pLaunch->f_SendBinary(_Data);
+	return pLaunch->f_SendBinary(_Data);
 }
 
 fp64 NMib::NProcess::NPlatform::fg_ProcessLaunch_GetRunningTime(void *_pLaunch)

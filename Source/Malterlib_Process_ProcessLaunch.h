@@ -310,10 +310,14 @@ namespace NMib::NProcess
 		static umint fs_KillProcessesInDirectory(NStr::CStr const &_NamePattern, NStr::CStr const &_ArgsPattern = {}, NStr::CStr const &_Directory = {}, fp64 _Timeout = 30.0);
 
 	private:
+		friend struct CProcessLaunchActor;
+
 		CProcessLaunch(CProcessLaunch const &_Other) = delete;
 		CProcessLaunch &operator = (CProcessLaunch const &_Other) = delete;
 
 		void fp_CheckOpen() const;
+		NStr::CStr fp_SendStdIn(NMib::NStr::CStrIO const &_Data) const;
+		NStr::CStr fp_SendStdInBinary(NContainer::CIOByteVector const &_Data) const;
 
 		void *mp_pProcessLaunch;
 		EProcessLaunchCloseFlag mp_DestructFlags;
