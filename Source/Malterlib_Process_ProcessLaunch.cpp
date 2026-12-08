@@ -287,10 +287,18 @@ namespace NMib::NProcess
 		return NPlatform::fg_ProcessLaunch_IsRunning(mp_pProcessLaunch);
 	}
 
+	// A write that fails is reported as general error output
 	void CProcessLaunch::f_SendStdIn(NMib::NStr::CStrIO const &_Data) const
 	{
+		fp_SendStdIn(_Data);
+	}
+
+	// Returns the error of a write that fails, which the launch also reports as general error output. A process that has closed its stdin ends the
+	// write without an error.
+	NStr::CStr CProcessLaunch::fp_SendStdIn(NMib::NStr::CStrIO const &_Data) const
+	{
 		fp_CheckOpen();
-		NPlatform::fg_ProcessLaunch_SendStdIn(mp_pProcessLaunch, _Data);
+		return NPlatform::fg_ProcessLaunch_SendStdIn(mp_pProcessLaunch, _Data);
 	}
 
 	void CProcessLaunch::f_CloseStdIn() const
@@ -299,10 +307,17 @@ namespace NMib::NProcess
 		NPlatform::fg_ProcessLaunch_CloseStdIn(mp_pProcessLaunch);
 	}
 
+	// A write that fails is reported as general error output
 	void CProcessLaunch::f_SendStdInBinary(NContainer::CIOByteVector const &_Data) const
 	{
+		fp_SendStdInBinary(_Data);
+	}
+
+	// Returns the error of a write that fails, which the launch also reports as general error output
+	NStr::CStr CProcessLaunch::fp_SendStdInBinary(NContainer::CIOByteVector const &_Data) const
+	{
 		fp_CheckOpen();
-		NPlatform::fg_ProcessLaunch_SendStdInBinary(mp_pProcessLaunch, _Data);
+		return NPlatform::fg_ProcessLaunch_SendStdInBinary(mp_pProcessLaunch, _Data);
 	}
 
 	fp64 CProcessLaunch::f_GetRunningTime() const

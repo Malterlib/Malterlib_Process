@@ -47,9 +47,9 @@ namespace NMib::NProcess::NPlatform
 		void f_Close(EProcessLaunchCloseFlag _Flags);
 
 		bool f_IsRunning();
-		void f_SendText(NStr::CStrIO const &_Text);
+		NStr::CStr f_SendText(NStr::CStrIO const &_Text);
 		void f_CloseStdIn();
-		void f_SendBinary(NContainer::CIOByteVector const &_Data);
+		NStr::CStr f_SendBinary(NContainer::CIOByteVector const &_Data);
 		fp64 f_GetRunningTime();
 		umint f_GetID();
 		bool f_TerminateTree(NStr::CStr &o_Errors);
@@ -83,6 +83,8 @@ namespace NMib::NProcess::NPlatform
 		void fp_Close();
 		virtual bool f_DestroyThread() override;
 		void fp_DestroyPipe(int &_Handle);
+		NStr::CStr fp_SendStdIn(void const *_pData, umint _nBytes);
+		void fp_ReportStdInErrors(bool _bLast);
 		void fp_RedirectOutput(bool _bWaitForEOF);
 		void fp_UpdateOverallStats
 			(
@@ -123,5 +125,10 @@ namespace NMib::NProcess::NPlatform
 
 		int mp_WakeupPipeRead;
 		int mp_WakeupPipeWrite;
+
+		NThread::CMutual mp_StdInErrorLock;
+		NStr::CStr mp_StdInErrors;            // Reported as output by the launch thread
+		NAtomic::TCAtomic<bool> mp_bStdInErrorsPending;
+		bool mp_bStdInErrorsReported = false; // The launch thread has reported its last output
 	};
 }

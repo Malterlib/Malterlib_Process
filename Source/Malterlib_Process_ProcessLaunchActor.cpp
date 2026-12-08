@@ -811,7 +811,10 @@ namespace NMib::NProcess
 			(
 				[_Data](NStorage::TCSharedPointer<CProcessLaunch> const &_pProcessLaunch)
 				{
-					_pProcessLaunch->f_SendStdInBinary(_Data);
+					// The launch also reports the error as general error output
+					NStr::CStr Error = _pProcessLaunch->fp_SendStdInBinary(_Data);
+					if (!Error.f_IsEmpty())
+						DMibError(Error);
 				}
 			)
 		;
@@ -824,7 +827,10 @@ namespace NMib::NProcess
 			(
 				[_Data](NStorage::TCSharedPointer<CProcessLaunch> const &_pProcessLaunch)
 				{
-					_pProcessLaunch->f_SendStdIn(_Data);
+					// The launch also reports the error as general error output
+					NStr::CStr Error = _pProcessLaunch->fp_SendStdIn(_Data);
+					if (!Error.f_IsEmpty())
+						DMibError(Error);
 				}
 			)
 		;
