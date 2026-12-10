@@ -2458,7 +2458,9 @@ namespace NMib::NProcess::NPlatform
 				return 0;
 			}
 
-			// A launched callback can stop the process and wait for the process to handle the stop, so the stop has to reach the process at once
+			// A launched callback can stop the process and wait for the process to handle the stop, so the stop has to reach the process at once.
+			// A pending stop that fails is an error of the launch, reported as its general error output like the pending signals on POSIX, without
+			// the "error: " of the requests that a proxy server fails itself.
 			NStr::CStr StopErrors;
 			if (bStopPending)
 			{
@@ -2610,7 +2612,9 @@ namespace NMib::NProcess::NPlatform
 
 			// After the exit, and when a close detaches from the process, the output that the pipes hold and the reads in flight are read without
 			// waiting for the consumer, which the size of the pipes bounds. Descendants can keep the pipes supplied, so the reads of each pipe stop
-			// once they have read that much, and what the descendants write after that isn't waited for.
+			// once they have read that much, and what the descendants write after that isn't waited for. A pipe can hold more than its requested
+			// size, as the system grows its buffer for a write that doesn't fit, which can be the last output of the process that exited; that
+			// output is already in memory and is read whole, so the budget stays what the pipes hold.
 			mp_bFinalRead = true;
 			while (SleepEx(0, true) == WAIT_IO_COMPLETION)
 				;
@@ -3472,7 +3476,10 @@ namespace NMib::NProcess::NPlatform
 			return (f_GetState() == NThread::EThreadState_Running);
 		}
 
-		// The launch thread reports an error as output, as it calls the output callbacks without synchronizing with the threads that write
+		// The launch thread reports an error as output, as it calls the output callbacks without synchronizing with the threads that write. Unlike
+		// on POSIX, the exit of the process doesn't end a write that waits for room while a descendant that inherited stdin doesn't read it, so the
+		// write keeps mp_PipeLock and a close waiting: ending it needs a cancellation that is retried against writes that begin after it, through a
+		// handle that outlives a concurrent close, which the Windows launch doesn't have.
 		NStr::CStr CConsoleRedirector::fp_SendStdIn(void const *_pData, umint _nBytes)
 		{
 			NStr::CStr Error;

@@ -85,7 +85,7 @@ namespace
 
 		void f_MapProcess(pid_t _ID);
 		void f_MapProcessParent(pid_t _ID, pid_t _ParentID);
-		void f_KillTree(NMib::NStr::CStr &_Log, aint _Depth = 0);
+		bool f_KillTree(NMib::NStr::CStr &_Log, aint _Depth = 0);
 		bool f_PauseTree();
 
 		DMibListLinkDS_Link(CProcessEntry, m_Link);
@@ -142,23 +142,29 @@ namespace
 		return bRet;
 	}
 
-	void CProcessEntry::f_KillTree(NMib::NStr::CStr &_Log, aint _Depth)
+	// Returns whether the process itself is gone: killed, or no longer there
+	bool CProcessEntry::f_KillTree(NMib::NStr::CStr &_Log, aint _Depth)
 	{
 		// DMibConOut("{sj*}Killing: {}\n", "", _Depth*3, f_GetID());
+		bool bGone = true;
 		if (kill(f_GetID(), SIGKILL))
 		{
 			int ErrNo = errno;
+			bGone = ErrNo == ESRCH;
 			_Log += NMib::NPlatform::fg_FormatErrno(NMib::NStr::CStr::CFormat("kill({}, SIGKILL) when terminating processes recursively") << f_GetID(), ErrNo);
 			_Log += DMibNewLine;
 		}
 		for (auto iChild = m_Children.f_GetIterator(); iChild; ++iChild)
 			iChild->f_KillTree(_Log, _Depth + 1);
+
+		return bGone;
 	}
 }
 
 bool NMib::NProcess::NPlatform::fg_MacOS_Process_TerminateTree(pid_t _ProcessID, NStr::CStr &_Errors)
 {
 	CProcessEntry Root;
+	bool bTerminated = false;
 	while (true)
 	{
 		timeval ThisStartTime;
@@ -196,14 +202,15 @@ bool NMib::NProcess::NPlatform::fg_MacOS_Process_TerminateTree(pid_t _ProcessID,
 		{
 			if (!pProcess->f_PauseTree())
 			{
-				// This means that no more processes were found this round, so we can kill the tree safely
-				pProcess->f_KillTree(_Errors, 0);
+				// This means that no more processes were found this round, so we can kill the tree safely. The tree is terminated only when
+				// the process itself is, as one that can't be signaled, such as an elevated one, keeps running.
+				bTerminated = pProcess->f_KillTree(_Errors, 0);
 				break;
 			}
 		}
 	}
 
-	return true;
+	return bTerminated;
 }
 
 NMib::NContainer::TCVector<NMib::NProcess::NPlatform::CPOSIXProcessInfo> NMib::NProcess::NPlatform::fg_Posix_ImpSpecefic_EnumProcesses()
