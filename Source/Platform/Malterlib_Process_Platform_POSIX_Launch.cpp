@@ -326,6 +326,8 @@ namespace NMib::NProcess::NPlatform
 			DMibLock(mp_NeedTerminationLock);
 			fp_DestroyPipe(mp_WakeupPipeRead);
 			fp_DestroyPipe(mp_WakeupPipeWrite);
+			fp_DestroyPipe(mp_StdInCancelPipeRead);
+			fp_DestroyPipe(mp_StdInCancelPipeWrite);
 		}
 		auto &SubSystem = *g_SubSystem_Process_Platform_POSIX_Launch;
 		{
@@ -1513,7 +1515,12 @@ namespace NMib::NProcess::NPlatform
 			, mc_HeldOutput   // The output was paused, so the pipe was read only at its end
 		};
 
-		auto fRead = [&](int _FileDes, EProcessLaunchOutputType _OutputType, bool _bHoldOutput) -> EReadEnd
+		// The read that ends the output after a termination of the tree doesn't wait for the consumer: its limits bound it, and output already in
+		// the pipes would otherwise be lost when the allowance of the termination went to a pipe that an escaped descendant keeps full
+		bool bFinalRead = false;
+
+		// _nReadLimit bounds the bytes read from the pipe, as a descendant that escaped the termination of the tree can keep a pipe full
+		auto fRead = [&](int _FileDes, EProcessLaunchOutputType _OutputType, bool _bHoldOutput, umint _nReadLimit) -> EReadEnd
 			{
 				// A read of this pipe paused the output, also when it emptied the pipe
 				bool bPausedOutput = false;
@@ -1521,10 +1528,14 @@ namespace NMib::NProcess::NPlatform
 				bool bWasPaused = false;
 				while (1)
 				{
-					bool bPaused = fp_IsOutputPaused() || _bHoldOutput;
+					bool bPaused = !bFinalRead && (fp_IsOutputPaused() || _bHoldOutput);
 					if (bRead && bPaused && !bWasPaused)
 						bPausedOutput = true;
 					bWasPaused = bPaused;
+
+					// The pause is checked first, so a read that used the rest of the limit and paused the output gives the other pipe the next turn
+					if (_nReadLimit == 0)
+						return bPausedOutput ? EReadEnd::mc_PausedOutput : EReadEnd::mc_NoOutput;
 
 					// While the output is paused a pipe is read only at its end, which finds the end of the output of a process that exits without
 					// writing more
@@ -1536,7 +1547,7 @@ namespace NMib::NProcess::NPlatform
 						uint8 Buffer[4096];
 
 						ssize_t ReadBytes;
-						ReadBytes = read(_FileDes, Buffer, 4096);
+						ReadBytes = read(_FileDes, Buffer, fg_Min(umint(4096), _nReadLimit));
 
 						if (ReadBytes == -1)
 						{
@@ -1550,6 +1561,7 @@ namespace NMib::NProcess::NPlatform
 							return EReadEnd::mc_EndOfFile;
 
 						bRead = true;
+						_nReadLimit -= umint(ReadBytes);
 						mp_nOutputBytesWithoutPausing -= fg_Min(mp_nOutputBytesWithoutPausing, umint(ReadBytes));
 
 						if (mp_LastLaunchOptions.m_bEnableStdRedirection)
@@ -1626,6 +1638,7 @@ namespace NMib::NProcess::NPlatform
 
 				// The process has exited, so the output is held open by descendants, which a tree termination ends
 				bool bTerminateTree = false;
+				bool bOutputEnds = false;
 				{
 					DMibLock(mp_NeedTerminationLock);
 					if (mp_NeedTermination & EProcessLaunchCloseFlag_TerminateProcessTree)
@@ -1633,14 +1646,32 @@ namespace NMib::NProcess::NPlatform
 						mp_NeedTermination = mp_NeedTermination & ~EProcessLaunchCloseFlag_TerminateProcessTree;
 						bTerminateTree = true;
 					}
+					bOutputEnds = mp_bOutputEndsAtTermination;
 				}
 
+				// The output ends at the termination only once the process itself is gone. A termination that fails to kill it, as for an elevated
+				// launch on macOS without a process ID or one that this process may not signal, leaves it running, so the output goes on to its end.
 				if (bTerminateTree)
 				{
 					NStr::CStr Errors;
-					if (!f_TerminateTree(Errors))
+					bool bTerminated = f_TerminateTree(Errors);
+					if (bTerminated)
+						bOutputEnds = true;
+					if (!bTerminated || !Errors.f_IsEmpty())
 						fp_OnOutput(EProcessLaunchOutputType_TerminateMessage, Errors);
 				}
+
+				// The output ends with what the pipes hold after the termination of the tree, and a write that the termination cut short adds at most
+				// the free space of its pipe. Before that, a round reads at most a mebibyte from each pipe, so a descendant that keeps a pipe full
+				// can't keep the launch from seeing a termination of the tree.
+				umint nStdOutReadLimit = 1024 * 1024;
+				umint nStdErrReadLimit = 1024 * 1024;
+				if (bOutputEnds)
+				{
+					nStdOutReadLimit = fsp_PipeOutputBytes(mp_StdoutRead) + 64 * 1024;
+					nStdErrReadLimit = fsp_PipeOutputBytes(mp_StderrRead) + 64 * 1024;
+				}
+				bFinalRead = bOutputEnds;
 
 				fReadBoth
 					(
@@ -1649,7 +1680,7 @@ namespace NMib::NProcess::NPlatform
 							if (bStdOutEof)
 								return EReadEnd::mc_NoOutput;
 
-							auto ReadEnd = fRead(mp_StdoutRead, EProcessLaunchOutputType_StdOut, _bHoldOutput);
+							auto ReadEnd = fRead(mp_StdoutRead, EProcessLaunchOutputType_StdOut, _bHoldOutput, nStdOutReadLimit);
 							if (ReadEnd == EReadEnd::mc_EndOfFile)
 								bStdOutEof = true;
 							return ReadEnd;
@@ -1659,17 +1690,43 @@ namespace NMib::NProcess::NPlatform
 							if (bStdErrEof)
 								return EReadEnd::mc_NoOutput;
 
-							auto ReadEnd = fRead(mp_StderrRead, EProcessLaunchOutputType_StdErr, _bHoldOutput);
+							auto ReadEnd = fRead(mp_StderrRead, EProcessLaunchOutputType_StdErr, _bHoldOutput, nStdErrReadLimit);
 							if (ReadEnd == EReadEnd::mc_EndOfFile)
 								bStdErrEof = true;
 							return ReadEnd;
 						}
 					)
 				;
+
+				// A descendant that left the process group, and so escaped the termination of the tree, can hold the output open for as long as
+				// it runs. The killed processes can't write more, so the output ends with what the pipes held after the termination.
+				if (bOutputEnds)
+					break;
+			}
+
+			// A close that asked to terminate the tree before the process was reaped left the termination to this thread, also when the output
+			// had already ended. A close after the reap terminates the tree itself.
+			bool bTerminateTree = false;
+			{
+				DMibLock(mp_NeedTerminationLock);
+				if (mp_NeedTermination & EProcessLaunchCloseFlag_TerminateProcessTree)
+				{
+					mp_NeedTermination = mp_NeedTermination & ~EProcessLaunchCloseFlag_TerminateProcessTree;
+					bTerminateTree = true;
+				}
+			}
+
+			if (bTerminateTree)
+			{
+				NStr::CStr Errors;
+				if (!f_TerminateTree(Errors))
+					fp_OnOutput(EProcessLaunchOutputType_TerminateMessage, Errors);
 			}
 		}
 		else
 		{
+			// A round of the launch loop reads at most a mebibyte from each pipe, so a process that keeps a pipe readable can't keep the loop from
+			// reaping it or handling a close
 			fReadBoth
 				(
 					[&](bool _bHoldOutput)
@@ -1677,7 +1734,7 @@ namespace NMib::NProcess::NPlatform
 						if (mp_StdoutRead == -1)
 							return EReadEnd::mc_NoOutput;
 
-						auto ReadEnd = fRead(mp_StdoutRead, EProcessLaunchOutputType_StdOut, _bHoldOutput);
+						auto ReadEnd = fRead(mp_StdoutRead, EProcessLaunchOutputType_StdOut, _bHoldOutput, 1024 * 1024);
 						if (ReadEnd == EReadEnd::mc_EndOfFile)
 							fp_DestroyPipe(mp_StdoutRead);
 						return ReadEnd;
@@ -1687,7 +1744,7 @@ namespace NMib::NProcess::NPlatform
 						if (mp_StderrRead == -1)
 							return EReadEnd::mc_NoOutput;
 
-						auto ReadEnd = fRead(mp_StderrRead, EProcessLaunchOutputType_StdErr, _bHoldOutput);
+						auto ReadEnd = fRead(mp_StderrRead, EProcessLaunchOutputType_StdErr, _bHoldOutput, 1024 * 1024);
 						if (ReadEnd == EReadEnd::mc_EndOfFile)
 							fp_DestroyPipe(mp_StderrRead);
 						return ReadEnd;
@@ -1754,6 +1811,7 @@ namespace NMib::NProcess::NPlatform
 			if (bReaped && (kill(ProcessID, 0) == 0 || errno == EPERM))
 				return bTerminated;
 
+			// The group is led by the launched process, which this process can signal, so a kill of the group that succeeds kills it too
 			if (kill(-ProcessID, SIGKILL) == 0)
 				return true;
 
@@ -1780,13 +1838,20 @@ namespace NMib::NProcess::NPlatform
 
 	// A reaped process has exited, which the launch reports once it has read the output, and its ID can be given to another process, so it is not
 	// signaled. Its group is, while the group has members: the ID of a group with members is not given to new processes, so once the process has
-	// been reaped, a process with its ID or no group with it means that the group is gone. A launch that has no process signals nothing, as kill
-	// with an ID of 0 or -1 signals other processes.
+	// been reaped, a process with its ID or no group with it means that the group is gone. A launch without a process ID signals nothing, as kill
+	// with an ID of 0 or -1 signals other processes. One that failed has no process to signal, while one that started without an ID, as an
+	// elevated launch on macOS that doesn't output the ID, has a process that the signal can't reach, so the signal fails.
 	bool CPOSIXLaunchContext::fp_SignalLocked(int _Signal, bool _bGroup, NStr::CStr &o_Errors)
 	{
 		pid_t ProcessID = mp_ProcessID.f_Load();
 		if (ProcessID <= 0)
-			return true;
+		{
+			if (!mp_bLaunchedProcess)
+				return true;
+
+			o_Errors += "The launched process has no process ID to signal";
+			return false;
+		}
 
 		bool bReaped = mp_bReaped.f_Load();
 		if (bReaped && (!_bGroup || kill(ProcessID, 0) == 0 || errno == EPERM))
@@ -1805,11 +1870,12 @@ namespace NMib::NProcess::NPlatform
 	}
 
 	// Runs once the launch has its process, or knows that it has none, and returns the errors of the signals for the launch to report
-	NStr::CStr CPOSIXLaunchContext::fp_SendPendingSignals()
+	NStr::CStr CPOSIXLaunchContext::fp_SendPendingSignals(bool _bStarted)
 	{
 		NStr::CStr Errors;
 		DMibLock(mp_ReapLock);
 		mp_bProcessIDPublished = true;
+		mp_bLaunchedProcess = _bStarted;
 		for (auto &Pending : mp_PendingSignals)
 		{
 			NStr::CStr Error;
@@ -1827,7 +1893,7 @@ namespace NMib::NProcess::NPlatform
 		bool bStarted = fp_DoStart(Errors);
 
 		// A launched callback can stop the process and wait for the process to handle the stop, so the stop has to reach the process at once
-		NStr::CStr SignalErrors = fp_SendPendingSignals();
+		NStr::CStr SignalErrors = fp_SendPendingSignals(bStarted);
 
 		fp_OnLaunched(Errors, bStarted ? (void *)(umint)mp_ProcessID.f_Load() : nullptr, bStarted);
 
@@ -1885,6 +1951,10 @@ namespace NMib::NProcess::NPlatform
 			// The wakeup pipe, stdout and stderr
 			pollfd ToPoll[3] = {};
 
+			// A descendant that escaped the termination of the tree can hold the pipes open without writing, and the exit of the process
+			// doesn't wake the poll, so once the tree is terminated the poll has a timeout and the process is reaped
+			bool bTreeTerminated = false;
+
 			while (true)
 			{
 				// Resuming the output and reading it without pausing write to the wakeup pipe. While the output is paused only the pipes that hold no
@@ -1903,7 +1973,15 @@ namespace NMib::NProcess::NPlatform
 				if (mp_StdoutRead == -1 && mp_StderrRead == -1)
 					PollReturn = poll(ToPoll, nPoll, 1); // In this case we have no way to get a notification when process exits
 				else
-					PollReturn = poll(ToPoll, nPoll, bOutputPaused ? int((fg_Max(mp_LastLaunchOptions.m_PausedOutputExitCheckInterval, fp64(0.001)) * fp64(1000.0)).f_ToIntRound()) : -1);
+				{
+					PollReturn = poll
+						(
+							ToPoll
+							, nPoll
+							, (bOutputPaused || bTreeTerminated) ? int((fg_Max(mp_LastLaunchOptions.m_PausedOutputExitCheckInterval, fp64(0.001)) * fp64(1000.0)).f_ToIntRound()) : -1
+						)
+					;
+				}
 
 				if (PollReturn == -1)
 				{
@@ -1950,6 +2028,13 @@ namespace NMib::NProcess::NPlatform
 					if (WaitResult > 0)
 						mp_bReaped.f_Store(1);
 				}
+
+				// Stdin belongs to the launched process: once it has exited, writes can only reach descendants that outlive it, which the launch
+				// doesn't serve, so they are cancelled before any callback for the exit, also while the output drains. Such a descendant can keep
+				// stdin open without reading it, which would keep a write waiting for room in the pipe and holding the pipe lock that a close of
+				// stdin or of the launch from those callbacks needs.
+				if (WaitResult > 0)
+					fp_CancelStdInWrites();
 
 				if (WaitResult == -1)
 				{
@@ -2015,6 +2100,8 @@ namespace NMib::NProcess::NPlatform
 						NeedTermination = mp_NeedTermination;
 						bNeedWait = mp_bNeedWait;
 						bClosed = mp_bClosed;
+						if (mp_bOutputEndsAtTermination)
+							bTreeTerminated = true;
 
 						// The output that resumes also wakes the launch while the stopped process exits, which a second SIGTERM could cut short
 						if (bClosed)
@@ -2031,8 +2118,17 @@ namespace NMib::NProcess::NPlatform
 							{
 								if ((NeedTermination & EProcessLaunchCloseFlag_TerminateProcessTree) || mp_LastLaunchOptions.m_bSandboxed)
 								{
-									if (!f_TerminateTree(TempRet))
-										bNeedWait = false;
+									bTreeTerminated = true;
+
+									// A sandboxed launch terminates its tree also for a close that asks to terminate only the process, so the output
+									// ends as after any termination of the tree. A termination that can't kill the process, as an elevated one that
+									// this process may not signal, reports why and keeps the wait that the close asked for, so the launch still reaps
+									// the process and reports its exit.
+									if (f_TerminateTree(TempRet))
+									{
+										DMibLock(mp_NeedTerminationLock);
+										mp_bOutputEndsAtTermination = true;
+									}
 								}
 								else
 								{
@@ -2077,7 +2173,11 @@ namespace NMib::NProcess::NPlatform
 			fcntl(mp_StdoutRead, F_SETFL, 0);
 		if (mp_StderrRead != -1)
 			fcntl(mp_StderrRead, F_SETFL, 0);*/
+		// A reaped process had its stdin writes cancelled when it was reaped. Without a reaped process, as for an elevated launch on macOS that
+		// has no process ID, the end of the output is the only sign that the process exited, so stdin stays writable until the final read has
+		// reached it.
 		fp_RedirectOutput(bExited);
+		fp_CancelStdInWrites();
 		fp_ReportStdInErrors(true);
 
 		if (bExited)
@@ -2085,6 +2185,7 @@ namespace NMib::NProcess::NPlatform
 			if (mp_LastLaunchOptions.m_fOnStateChange)
 				fp_OnExit(ExitCode);
 		}
+
 		fp_Close();
 		return 0;
 	}
@@ -2159,6 +2260,7 @@ namespace NMib::NProcess::NPlatform
 	{
 		DMibLock(mp_NeedTerminationLock);
 		mp_bTreeTerminated = true;
+		mp_bOutputEndsAtTermination = true;
 		fp_Wakeup();
 	}
 
@@ -2300,6 +2402,7 @@ namespace NMib::NProcess::NPlatform
 	bool CPOSIXLaunchContext::f_Open(CProcessLaunchParams const &_Options, NStorage::TCSharedPointer<NPrivate::CUnhandledOutput> &&_pUnhandledOutput)
 	{
 		mp_LastLaunchOptions = _Options;
+		mp_bSandboxed = _Options.m_bSandboxed;
 		mp_pUnhandledOutput = fg_Move(_pUnhandledOutput);
 		return true;
 	}
@@ -2323,6 +2426,11 @@ namespace NMib::NProcess::NPlatform
 		fcntl(mp_WakeupPipeRead, F_SETFL, fcntl(mp_WakeupPipeRead, F_GETFL) | O_NONBLOCK);
 		fcntl(mp_WakeupPipeWrite, F_SETFL, fcntl(mp_WakeupPipeWrite, F_GETFL) | O_NONBLOCK);
 
+		if (!fg_CreatePipe(mp_StdInCancelPipeRead, mp_StdInCancelPipeWrite))
+			DMibError(NStr::CStrNonTracked(NMib::NPlatform::fg_FormatErrno("pipe (process launch stdin cancel)", errno)));
+
+		fcntl(mp_StdInCancelPipeWrite, F_SETFL, fcntl(mp_StdInCancelPipeWrite, F_GETFL) | O_NONBLOCK);
+
 		if (mp_LastLaunchOptions.m_bThreaded)
 		{
 			m_RefCount.f_Increase(DIfRefCountDebugging(m_DebugSelfThreadRef));
@@ -2343,7 +2451,7 @@ namespace NMib::NProcess::NPlatform
 		{
 			{
 				DMibLock(mp_NeedTerminationLock);
-				mp_NeedTermination = (_Flags & (EProcessLaunchCloseFlag_TerminateProcess | EProcessLaunchCloseFlag_TerminateProcessTree | EProcessLaunchCloseFlag_StopProcess));
+				mp_NeedTermination = fp_CloseTermination(_Flags);
 				if (_Flags & (EProcessLaunchCloseFlag_LingerUntilDone | EProcessLaunchCloseFlag_BlockOnExit))
 					mp_bNeedWait = true;
 				// The starting thread runs the launch until the exit and can be the consumer of its output, so the launch reads like a closed one,
@@ -2356,12 +2464,24 @@ namespace NMib::NProcess::NPlatform
 		return true;
 	}
 
+	// A sandboxed launch terminates its tree also for a close that asks to terminate only the process, also when the launch has already reaped
+	// the process and only waits for the output that descendants hold open.
+	EProcessLaunchCloseFlag CPOSIXLaunchContext::fp_CloseTermination(EProcessLaunchCloseFlag _Flags) const
+	{
+		auto NeedTermination = _Flags & (EProcessLaunchCloseFlag_TerminateProcess | EProcessLaunchCloseFlag_TerminateProcessTree | EProcessLaunchCloseFlag_StopProcess);
+		if (mp_bSandboxed && (NeedTermination & EProcessLaunchCloseFlag_TerminateProcess))
+			NeedTermination = NeedTermination | EProcessLaunchCloseFlag_TerminateProcessTree;
+
+		return NeedTermination;
+	}
+
 	void CPOSIXLaunchContext::f_Close(EProcessLaunchCloseFlag _Flags)
 	{
+		auto NeedTermination = fp_CloseTermination(_Flags);
 		bool bNeedWait;
 		{
 			DMibLock(mp_NeedTerminationLock);
-			mp_NeedTermination = (_Flags & (EProcessLaunchCloseFlag_TerminateProcess | EProcessLaunchCloseFlag_TerminateProcessTree | EProcessLaunchCloseFlag_StopProcess));
+			mp_NeedTermination = NeedTermination;
 			if (_Flags & (EProcessLaunchCloseFlag_LingerUntilDone | EProcessLaunchCloseFlag_BlockOnExit))
 				mp_bNeedWait = true;
 			mp_bClosed = true;
@@ -2371,7 +2491,7 @@ namespace NMib::NProcess::NPlatform
 		}
 
 		// The launch thread can be done with a process that has exited while descendants live on
-		if ((_Flags & EProcessLaunchCloseFlag_TerminateProcessTree) && mp_bReaped.f_Load())
+		if ((NeedTermination & EProcessLaunchCloseFlag_TerminateProcessTree) && mp_bReaped.f_Load())
 		{
 			NStr::CStr Errors;
 			f_TerminateTree(Errors);
@@ -2385,9 +2505,9 @@ namespace NMib::NProcess::NPlatform
 		return (f_GetState() == NThread::EThreadState_Running);
 	}
 
-	// A blocking write to a pipe can return before all the data is written when the thread is interrupted, such as when the kernel
-	// tears down an io_uring that the thread used. The launch thread reports an error as output, as it calls the output callbacks without
-	// synchronizing with the threads that write.
+	// A write to a pipe can return before all the data is written when the thread is interrupted, such as when the kernel tears down an io_uring
+	// that the thread used. The launch thread reports an error as output, as it calls the output callbacks without synchronizing with the threads
+	// that write. A write that the end of the launch cancels ends without an error, as one to a process that closed its stdin does.
 	NStr::CStr CPOSIXLaunchContext::fp_SendStdIn(void const *_pData, umint _nBytes)
 	{
 		int ErrNo = 0;
@@ -2396,8 +2516,14 @@ namespace NMib::NProcess::NPlatform
 			if (mp_StdinWrite == -1)
 				return {};
 
+			// The write waits for room in the pipe in a poll that the cancellation also wakes
+			int Flags = fcntl(mp_StdinWrite, F_GETFL);
+			if (Flags != -1 && !(Flags & O_NONBLOCK))
+				fcntl(mp_StdinWrite, F_SETFL, Flags | O_NONBLOCK);
+
+			// The cancellation is checked before each write, as a descendant that drains stdin lets the writes go on without waiting
 			uint8 const *pData = (uint8 const *)_pData;
-			while (_nBytes)
+			while (_nBytes && !mp_bStdInCancelled.f_Load())
 			{
 				ssize_t nWritten = write(mp_StdinWrite, pData, _nBytes);
 				if (nWritten < 0)
@@ -2406,14 +2532,14 @@ namespace NMib::NProcess::NPlatform
 					if (WriteErrNo == EINTR)
 						continue;
 
-					// An elevated macOS launch uses one descriptor for stdin and stdout, which the launch thread makes non-blocking for its reads, so the
-					// write waits for the process to make room the way a blocking write does
 					if (WriteErrNo == EAGAIN || WriteErrNo == EWOULDBLOCK)
 					{
-						pollfd ToPoll = {};
-						ToPoll.fd = mp_StdinWrite;
-						ToPoll.events = POLLOUT;
-						if (poll(&ToPoll, 1, -1) == -1)
+						pollfd ToPoll[2] = {};
+						ToPoll[0].fd = mp_StdinWrite;
+						ToPoll[0].events = POLLOUT;
+						ToPoll[1].fd = mp_StdInCancelPipeRead;
+						ToPoll[1].events = POLLRDNORM;
+						if (poll(ToPoll, 2, -1) == -1)
 						{
 							int PollErrNo = errno;
 							if (PollErrNo != EINTR)
@@ -2422,6 +2548,7 @@ namespace NMib::NProcess::NPlatform
 								break;
 							}
 						}
+
 						continue;
 					}
 
@@ -2453,6 +2580,17 @@ namespace NMib::NProcess::NPlatform
 		}
 
 		return Error;
+	}
+
+	// The cancel pipe stays readable once written, so every write that waits for room afterwards ends too
+	void CPOSIXLaunchContext::fp_CancelStdInWrites()
+	{
+		if (mp_bStdInCancelled.f_Exchange(true))
+			return;
+
+		ch8 Cancel = 0;
+		while (write(mp_StdInCancelPipeWrite, &Cancel, sizeof(Cancel)) == -1 && errno == EINTR)
+			;
 	}
 
 	void CPOSIXLaunchContext::fp_ReportStdInErrors(bool _bLast)
@@ -2618,6 +2756,7 @@ void NMib::NProcess::NPlatform::fg_ProcessLaunch_TerminateTree(void *_pLaunch)
 	if (!pLaunch->f_TerminateTree(Error))
 		DMibError(Error);
 
+	// A termination that doesn't kill the process itself throws, so the output ends at the termination only once the process is gone
 	pLaunch->f_ReadTerminatedTreeOutput();
 }
 

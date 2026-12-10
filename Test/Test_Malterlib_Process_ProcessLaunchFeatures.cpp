@@ -146,6 +146,8 @@ namespace
 		void f_TestStopFromLaunchedCallback();
 		void f_TestTerminatedTreeSurvivorOutput();
 		void f_TestSignalClosedLaunch();
+		void f_TestActorDestroyWithStdInHeldByEscapee();
+		void f_TestExitCallbackClosesStdInHeldByEscapee();
 #endif
 
 #ifdef DPlatformFamily_Windows
@@ -2386,26 +2388,194 @@ namespace
 				DMibAssertTrue(WriterLine);
 				WriterID = WriterLine->f_Trim().f_ToInt(pid_t(0));
 				DMibAssert(WriterID, >, 0);
+				CReapWatch WriterReapWatch(WriterID);
 				DMibAssertTrue(pOutputPauses->f_WaitFor(1, 30.0));
 				DMibAssertTrue(fg_WaitForExitWithoutReaping(Launch.f_GetProcessID()));
 
+				// The writer can end at once, as the launch closes the pipes after its bounded read, so whether it survived the termination is
+				// checked only by the escapee tests.
 				Launch.f_TerminateProcessTree();
-				DMibExpectTrue(NProcess::NPlatform::fg_Process_IsRunning(WriterID));
 
-				// The launch reads what the terminated tree left without pausing, and then stops reading again. Without the bound it reads what the
-				// writer goes on to write and never stops.
-				DMibAssertTrue(pOutputPauses->f_WaitFor(2, 30.0));
-				umint nDispatchedAfterTermination = Dispatched.f_GetNumDispatched();
-				NFunction::TCFunction<void ()> fToDispatch;
-				for (umint iDispatched = 0; iDispatched < nDispatchedAfterTermination && Dispatched.f_Pop(fToDispatch); ++iDispatched)
-					fToDispatch();
+				// The launch reads what the terminated tree left without pausing, and then ends the output and closes the pipes, which ends the
+				// writer as it writes. Without the bound it reads what the writer goes on to write and never stops.
+				DMibAssertTrue(WriterReapWatch.f_Wait(30.0));
+				WriterID = 0;
+				Dispatched.f_RunDispatched();
 				DMibExpect(nReceivedBytes, <=, 1024 * 1024);
-
-				pid_t KilledWriterID = fg_Exchange(WriterID, 0);
-				DMibExpect(kill(KilledWriterID, SIGKILL), ==, 0);
 			}
 
 			Dispatched.f_Clear();
+		};
+
+		DMibTestSuite("Terminated Tree Escapee Holding Output")
+		{
+			CTestFifo IDFifo("ID");
+
+			// The shell exits at once and leaves a process that holds the output open without writing, which a tree termination of a launch
+			// without its own process group doesn't find
+			CStr Script = "/bin/sh -c 'echo $$ > \"$1\"; exec /bin/sleep 600' sh \"$1\" & exit 0";
+
+			CProcessLaunchParams LaunchParams = CProcessLaunchParams::fs_LaunchExecutable("/bin/sh", {"-c", Script, "sh", IDFifo.m_Path}, CFile::fs_GetCurrentDirectory(), nullptr);
+			LaunchParams.m_bThreaded = true;
+
+			pid_t EscapeeID = 0;
+			auto KillEscapee = g_OnScopeExit / [&]
+				{
+					if (EscapeeID > 0)
+						kill(EscapeeID, SIGKILL);
+				}
+			;
+
+			// The close terminates nothing, so it returns only because the termination ended the output
+			CStopwatch Stopwatch(true);
+			{
+				CProcessLaunch Launch(LaunchParams, EProcessLaunchCloseFlag_BlockOnExit);
+
+				auto EscapeeLine = IDFifo.f_ReadLine(30.0);
+				DMibAssertTrue(EscapeeLine);
+				EscapeeID = EscapeeLine->f_Trim().f_ToInt(pid_t(0));
+				DMibAssert(EscapeeID, >, 0);
+				DMibAssertTrue(fg_WaitForExitWithoutReaping(Launch.f_GetProcessID()));
+
+				Launch.f_TerminateProcessTree();
+			}
+
+			DMibExpect(Stopwatch.f_GetTime(), <, 60.0);
+			DMibExpectTrue(NProcess::NPlatform::fg_Process_IsRunning(EscapeeID));
+		};
+
+		DMibTestSuite("Close Terminating Tree With Escapee Holding Output")
+		{
+			CTestFifo IDFifo("ID");
+			CTestFifo OrphanedFifo("Orphaned");
+
+			// The subshell exits at once, so the process it leaves holds the output open without writing and is outside the tree of the launch,
+			// which a launch without its own process group doesn't find. The process of the launch runs until the close terminates its tree.
+			// The shell tells when the subshell has exited, as the escapee is in the tree until then.
+			CStr Script = "( /bin/sh -c 'echo $$ > \"$1\"; exec /bin/sleep 600' sh \"$1\" & ); echo > \"$2\"; exec /bin/sleep 600";
+
+			CProcessLaunchParams LaunchParams = CProcessLaunchParams::fs_LaunchExecutable
+				(
+					"/bin/sh"
+					, {"-c", Script, "sh", IDFifo.m_Path, OrphanedFifo.m_Path}
+					, CFile::fs_GetCurrentDirectory()
+					, nullptr
+				)
+			;
+			LaunchParams.m_bThreaded = true;
+			LaunchParams.m_PausedOutputExitCheckInterval = 0.01;
+
+			pid_t EscapeeID = 0;
+			auto KillEscapee = g_OnScopeExit / [&]
+				{
+					if (EscapeeID > 0)
+						kill(EscapeeID, SIGKILL);
+				}
+			;
+
+			// The close returns only when the launch reaps the process that it terminated, which its output doesn't report
+			{
+				CProcessLaunch Launch(LaunchParams, EProcessLaunchCloseFlag_TerminateProcessTree | EProcessLaunchCloseFlag_BlockOnExit);
+
+				auto EscapeeLine = IDFifo.f_ReadLine(30.0);
+				DMibAssertTrue(EscapeeLine);
+				EscapeeID = EscapeeLine->f_Trim().f_ToInt(pid_t(0));
+				DMibAssert(EscapeeID, >, 0);
+				DMibAssertTrue(OrphanedFifo.f_ReadLine(30.0));
+			}
+
+			DMibExpectTrue(NProcess::NPlatform::fg_Process_IsRunning(EscapeeID));
+		};
+
+		DMibTestSuite("Terminated Tree Escapee Writing Output")
+		{
+			CTestFifo IDFifo("ID");
+
+			// The process that the shell leaves keeps writing, so the pipe always holds output, which the launch reads without waiting for a
+			// consumer
+			CStr Script = "/bin/sh -c 'echo $$ > \"$1\"; exec /usr/bin/yes' sh \"$1\" & exit 0";
+
+			CProcessLaunchParams LaunchParams = CProcessLaunchParams::fs_LaunchExecutable("/bin/sh", {"-c", Script, "sh", IDFifo.m_Path}, CFile::fs_GetCurrentDirectory(), nullptr);
+			LaunchParams.m_bThreaded = true;
+
+			pid_t EscapeeID = 0;
+			auto KillEscapee = g_OnScopeExit / [&]
+				{
+					if (EscapeeID > 0 && NProcess::NPlatform::fg_Process_IsRunning(EscapeeID))
+						kill(EscapeeID, SIGKILL);
+				}
+			;
+
+			// The close returns only because the read of the output after the termination is bounded
+			CStopwatch Stopwatch(true);
+			{
+				CProcessLaunch Launch(LaunchParams, EProcessLaunchCloseFlag_BlockOnExit);
+
+				auto EscapeeLine = IDFifo.f_ReadLine(30.0);
+				DMibAssertTrue(EscapeeLine);
+				EscapeeID = EscapeeLine->f_Trim().f_ToInt(pid_t(0));
+				DMibAssert(EscapeeID, >, 0);
+				DMibAssertTrue(fg_WaitForExitWithoutReaping(Launch.f_GetProcessID()));
+
+				Launch.f_TerminateProcessTree();
+			}
+
+			DMibExpect(Stopwatch.f_GetTime(), <, 60.0);
+		};
+
+		DMibTestSuite("Sandboxed Close After The Process Was Reaped")
+		{
+			CTestFifo IDFifo("ID");
+			CTestFifo ExitFifo("Exit");
+
+			// The shell leaves a process in the process group of the launch that holds the output open without writing, and exits when the test
+			// tells it to, once the test watches for the reap of that process
+			CStr Script = "/bin/sh -c 'echo $$ > \"$1\"; exec /bin/sleep 600' sh \"$1\" & read Line < \"$2\"; exit 0";
+
+			CProcessLaunchParams LaunchParams = CProcessLaunchParams::fs_LaunchExecutable
+				(
+					"/bin/sh"
+					, {"-c", Script, "sh", IDFifo.m_Path, ExitFifo.m_Path}
+					, CFile::fs_GetCurrentDirectory()
+					, nullptr
+				)
+			;
+			LaunchParams.m_bThreaded = true;
+			LaunchParams.m_bSandboxed = true;
+			LaunchParams.m_bCreateNewProcessGroup = true;
+
+			pid_t EscapeeID = 0;
+			auto KillEscapee = g_OnScopeExit / [&]
+				{
+					if (EscapeeID > 0 && NProcess::NPlatform::fg_Process_IsRunning(EscapeeID))
+						kill(EscapeeID, SIGKILL);
+				}
+			;
+
+			NStorage::TCOptional<CReapWatch> EscapeeReapWatch;
+
+			// The launch reaps the process and waits for the output that the escapee holds open before it handles the close, which asks to
+			// terminate only the process and which the sandbox turns into a termination of the tree
+			CStopwatch Stopwatch(true);
+			{
+				CProcessLaunch Launch(LaunchParams, EProcessLaunchCloseFlag_TerminateProcess | EProcessLaunchCloseFlag_BlockOnExit);
+
+				auto EscapeeLine = IDFifo.f_ReadLine(30.0);
+				DMibAssertTrue(EscapeeLine);
+				EscapeeID = EscapeeLine->f_Trim().f_ToInt(pid_t(0));
+				DMibAssert(EscapeeID, >, 0);
+
+				EscapeeReapWatch = fg_Construct(umint(EscapeeID));
+
+				// The close wakes the launch, which reaps the exited process before it handles the close
+				DMibAssertTrue(ExitFifo.f_Signal());
+				DMibAssertTrue(fg_WaitForExitWithoutReaping(Launch.f_GetProcessID()));
+			}
+
+			DMibExpect(Stopwatch.f_GetTime(), <, 60.0);
+
+			// The escapee is in the process group of the launch, which the termination of the tree ends
+			DMibExpectTrue(EscapeeReapWatch->f_Wait(30.0));
 		};
 	}
 
@@ -2419,6 +2589,235 @@ namespace
 			CProcessLaunch Launch(LaunchParams, EProcessLaunchCloseFlag_BlockOnExit);
 			Launch.f_Close(EProcessLaunchCloseFlag_BlockOnExit);
 			DMibExpectExceptionType(Launch.f_Signal(SIGTERM), NException::CException);
+		};
+	}
+
+	void CProcessLaunchFeatures_Tests::f_TestActorDestroyWithStdInHeldByEscapee()
+	{
+		DMibTestSuite("Actor Destroy With StdIn Held By Escapee") -> NConcurrency::TCFuture<void>
+		{
+			NStorage::TCSharedPointer<CTestFifo> pIDFifo = fg_Construct("ID");
+			NStorage::TCSharedPointer<CTestFifo> pOrphanedFifo = fg_Construct("Orphaned");
+
+			// The subshell exits at once, so the process it leaves is outside the tree of the launch, which a launch without its own process group
+			// doesn't find. That process holds stdin open and reads one byte of it, which tells that the stdin write has begun, and then reads no
+			// more, so the write waits for room in the pipe. The shell tells when the subshell has exited, as the escapee is in the tree until then.
+			CStr Script =
+				"exec 3<&0\n"
+				"( /bin/sh -c 'dd bs=1 count=1 of=/dev/null 2>/dev/null; echo $$ > \"$1\"; exec /bin/sleep 600' sh \"$1\" <&3 >/dev/null 2>&1 3<&- & )\n"
+				"exec 3<&-\n"
+				"echo > \"$2\"\n"
+				"exec /bin/sleep 600\n"
+			;
+
+			NConcurrency::TCActor<CProcessLaunchActor> LaunchActor = fg_Construct();
+
+			CProcessLaunchActor::CLaunch Launch
+				(
+					CProcessLaunchParams::fs_LaunchExecutable("/bin/sh", {"-c", Script, "sh", pIDFifo->m_Path, pOrphanedFifo->m_Path}, CFile::fs_GetCurrentDirectory(), nullptr)
+				)
+			;
+			Launch.m_DestructFlags |= EProcessLaunchCloseFlag_TerminateProcessTree;
+
+			NConcurrency::TCPromiseFuturePair<void> LaunchedPromise;
+			Launch.m_Params.m_fOnStateChange = [LaunchedPromise = fg_Move(LaunchedPromise.m_Promise)](CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)
+				{
+					if (_State.f_GetTypeID() == EProcessLaunchState_Launched)
+						LaunchedPromise.f_SetResult();
+				}
+			;
+
+			auto LaunchSubscription = co_await LaunchActor(&CProcessLaunchActor::f_Launch, fg_Move(Launch), NConcurrency::fg_CurrentActor());
+
+			// A threaded launch takes stdin only once it has its process, which it reports as launched
+			co_await fg_Move(LaunchedPromise.m_Future).f_Timeout(60.0, "Timed out waiting for the launch");
+
+			pid_t EscapeeID = 0;
+			auto KillEscapee = g_OnScopeExit / [&]
+				{
+					if (EscapeeID > 0)
+						kill(EscapeeID, SIGKILL);
+				}
+			;
+
+			// More than any pipe holds
+			CIOByteVector Input;
+			Input.f_SetLen(16 * 1024 * 1024);
+			NConcurrency::TCFuture<void> SendResult = LaunchActor(&CProcessLaunchActor::f_SendStdInBinary, fg_Move(Input));
+
+			auto BlockingCheckout = NConcurrency::fg_BlockingActor();
+			auto IDLine = co_await
+				(
+					NConcurrency::g_Dispatch(BlockingCheckout) / [pIDFifo]
+					{
+						return pIDFifo->f_ReadLine(30.0);
+					}
+				)
+			;
+			DMibAssertTrue(IDLine);
+			EscapeeID = IDLine->f_Trim().f_ToInt(pid_t(0));
+			DMibAssert(EscapeeID, >, 0);
+
+			bool bOrphaned = co_await
+				(
+					NConcurrency::g_Dispatch(BlockingCheckout) / [pOrphanedFifo]
+					{
+						return !!pOrphanedFifo->f_ReadLine(30.0);
+					}
+				)
+			;
+			DMibAssertTrue(bOrphaned);
+
+			// The destroy terminates the tree, which leaves the escapee holding stdin, and the end of the launch ends the write
+			co_await fg_Move(LaunchActor).f_Destroy().f_Timeout(60.0, "Timed out destroying the launch actor");
+			co_await fg_Move(SendResult).f_Timeout(60.0, "Timed out waiting for the stdin write");
+
+			DMibExpectTrue(NProcess::NPlatform::fg_Process_IsRunning(EscapeeID));
+
+			co_return {};
+		};
+	}
+
+	void CProcessLaunchFeatures_Tests::f_TestExitCallbackClosesStdInHeldByEscapee()
+	{
+		DMibTestSuite("Exit Callback Closes StdIn Held By Escapee") -> NConcurrency::TCFuture<void>
+		{
+			// The launch reports a process that a signal ended as general error output before the exit, from the same thread
+			for (umint iCase = 0; iCase < 2; ++iCase)
+			{
+				bool bSignal = iCase == 1;
+				DMibTestPath(bSignal ? "Signal Output Callback" : "Exit Callback");
+
+				NStorage::TCSharedPointer<CTestFifo> pIDFifo = fg_Construct("ID");
+				NStorage::TCSharedPointer<CTestFifo> pOrphanedFifo = fg_Construct("Orphaned");
+				NStorage::TCSharedPointer<CTestFifo> pExitFifo = fg_Construct("Exit");
+
+				// The escapee holds stdin open and reads one byte of it, which tells that the stdin write has begun, and then reads no more, so the
+				// write waits for room in the pipe when the shell exits. The shell exits, or kills itself, when the test tells it to.
+				CStr Script = CStr
+					(
+						"exec 3<&0\n"
+						"( /bin/sh -c 'dd bs=1 count=1 of=/dev/null 2>/dev/null; echo $$ > \"$1\"; exec /bin/sleep 600' sh \"$1\" <&3 >/dev/null 2>&1 3<&- & )\n"
+						"exec 3<&-\n"
+						"echo > \"$2\"\n"
+						"read Line < \"$3\"\n"
+					)
+					+ (bSignal ? "kill -KILL $$\n" : "exit 0\n")
+				;
+
+				CProcessLaunchParams LaunchParams = CProcessLaunchParams::fs_LaunchExecutable
+					(
+						"/bin/sh"
+						, {"-c", Script, "sh", pIDFifo->m_Path, pOrphanedFifo->m_Path, pExitFifo->m_Path}
+						, CFile::fs_GetCurrentDirectory()
+						, nullptr
+					)
+				;
+				LaunchParams.m_bThreaded = true;
+
+				struct CState
+				{
+					CProcessLaunch *m_pLaunch = nullptr;
+					NThread::CEvent m_LaunchedEvent;
+					NThread::CEvent m_ExitedEvent;
+				};
+
+				NStorage::TCSharedPointer<CState> pState = fg_Construct();
+
+				// The callbacks run on the launch thread and close stdin, which waits for a write that holds the pipe
+				LaunchParams.m_fOnStateChange = [pState](CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)
+					{
+						if (_State.f_GetTypeID() == EProcessLaunchState_Launched)
+							pState->m_LaunchedEvent.f_SetSignaled();
+						else if (_State.f_GetTypeID() == EProcessLaunchState_Exited)
+						{
+							pState->m_pLaunch->f_CloseStdIn();
+							pState->m_ExitedEvent.f_SetSignaled();
+						}
+					}
+				;
+				LaunchParams.m_fOnOutput = [pState](EProcessLaunchOutputType _OutputType, CStr const &_Output)
+					{
+						if (_OutputType == EProcessLaunchOutputType_GeneralError && _Output.f_StartsWith("Process terminated due to signal"))
+							pState->m_pLaunch->f_CloseStdIn();
+					}
+				;
+
+				NStorage::TCUniquePointer<CProcessLaunch> pLaunch = fg_Construct(LaunchParams, EProcessLaunchCloseFlag_TerminateProcessTree);
+				pState->m_pLaunch = pLaunch.f_Get();
+
+				// A threaded launch takes stdin only once it has its process, which it reports as launched
+				DMibAssertFalse(pState->m_LaunchedEvent.f_WaitTimeout(60.0));
+
+				pid_t EscapeeID = 0;
+				auto KillEscapee = g_OnScopeExit / [&]
+					{
+						if (EscapeeID > 0)
+							kill(EscapeeID, SIGKILL);
+					}
+				;
+
+				// More than any pipe holds
+				auto WriteCheckout = NConcurrency::fg_BlockingActor();
+				NConcurrency::TCFuture<void> SendResult =
+					(
+						NConcurrency::g_Dispatch(WriteCheckout) / [pLaunch = pLaunch.f_Get()]
+						{
+							CIOByteVector Input;
+							Input.f_SetLen(16 * 1024 * 1024);
+							pLaunch->f_SendStdInBinary(Input);
+						}
+					)
+				;
+
+				auto BlockingCheckout = NConcurrency::fg_BlockingActor();
+				auto IDLine = co_await
+					(
+						NConcurrency::g_Dispatch(BlockingCheckout) / [pIDFifo]
+						{
+							return pIDFifo->f_ReadLine(30.0);
+						}
+					)
+				;
+				DMibAssertTrue(IDLine);
+				EscapeeID = IDLine->f_Trim().f_ToInt(pid_t(0));
+				DMibAssert(EscapeeID, >, 0);
+
+				bool bOrphaned = co_await
+					(
+						NConcurrency::g_Dispatch(BlockingCheckout) / [pOrphanedFifo]
+						{
+							return !!pOrphanedFifo->f_ReadLine(30.0);
+						}
+					)
+				;
+				DMibAssertTrue(bOrphaned);
+
+				// The shell ends while the write waits, and the reap of the shell ends the write before the callbacks close stdin
+				DMibExpectTrue(pExitFifo->f_Signal());
+
+				bool bTimedOut = co_await
+					(
+						NConcurrency::g_Dispatch(BlockingCheckout) / [pState]
+						{
+							return pState->m_ExitedEvent.f_WaitTimeout(60.0);
+						}
+					)
+				;
+				if (bTimedOut)
+				{
+					// The launch thread waits for the write, which closing the launch would wait for too. The detached launch keeps the test process
+					// from shutting down, so the runner's timeout ends and reports the run.
+					pLaunch.f_Detach();
+				}
+				DMibAssertFalse(bTimedOut);
+
+				co_await fg_Move(SendResult).f_Timeout(60.0, "Timed out waiting for the stdin write");
+
+				pLaunch.f_Clear();
+			}
+
+			co_return {};
 		};
 	}
 #endif
@@ -2969,6 +3368,8 @@ namespace
 			f_TestStopFromLaunchedCallback();
 			f_TestTerminatedTreeSurvivorOutput();
 			f_TestSignalClosedLaunch();
+			f_TestActorDestroyWithStdInHeldByEscapee();
+			f_TestExitCallbackClosesStdInHeldByEscapee();
 #endif
 #ifdef DPlatformFamily_macOS
 			f_TestInheritedExceptionPorts();
