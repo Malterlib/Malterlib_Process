@@ -149,7 +149,8 @@ namespace
 		if (fg_GetSys()->f_GetEnvironmentVariable("MibTestTreeRole") == "Grandchild")
 		{
 			CFile::fs_WriteStringToFile(IDFile, fg_Format("{}", NProcess::NPlatform::fg_Process_GetCurrentUID()));
-			NSys::fg_Thread_Sleep(60.0f);
+			// Sleeping well beyond the test timeouts makes the tests less likely to mistake a normal exit for tree termination.
+			NSys::fg_Thread_Sleep(600.0f);
 			return;
 		}
 
@@ -280,15 +281,19 @@ namespace
 					co_await NConcurrency::fg_Timeout(0.05);
 			}
 			DMibAssert(GrandchildID, !=, 0);
-			DMibExpectTrue(NProcess::NPlatform::fg_Process_IsRunning(GrandchildID));
+			DMibAssertTrue(NProcess::NPlatform::fg_Process_IsRunning(GrandchildID));
 
-			co_await fg_Move(LaunchActor).f_Destroy();
+			co_await fg_Move(LaunchActor).f_Destroy().f_Timeout(30.0, "Timed out destroying the launch actor");
 
 			Stopwatch.f_Start();
-			while (NProcess::NPlatform::fg_Process_IsRunning(GrandchildID) && Stopwatch.f_GetTime() < 30.0)
+			bool bGrandchildRunning = NProcess::NPlatform::fg_Process_IsRunning(GrandchildID);
+			while (bGrandchildRunning && Stopwatch.f_GetTime() < 30.0)
+			{
 				co_await NConcurrency::fg_Timeout(0.05);
+				bGrandchildRunning = NProcess::NPlatform::fg_Process_IsRunning(GrandchildID);
+			}
 
-			DMibExpectFalse(NProcess::NPlatform::fg_Process_IsRunning(GrandchildID));
+			DMibExpectFalse(bGrandchildRunning);
 
 			co_return {};
 		};

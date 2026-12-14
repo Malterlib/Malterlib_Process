@@ -17,6 +17,33 @@
 #include <sys/prctl.h>
 #include <unistd.h>
 
+namespace
+{
+	// Linux writes the command name unescaped in /proc/<pid>/stat. It can contain ')', so only the last ')' ends the name.
+	bool fg_SplitProcStat(ch8 const *_pData, umint _Len, int32 &o_ProcessID, NMib::NStr::CStr &o_Command, NMib::NStr::CStrPtr &o_Fields)
+	{
+		umint iCommandStart = 0;
+		while (iCommandStart < _Len && _pData[iCommandStart] != '(')
+			++iCommandStart;
+
+		umint iCommandEnd = _Len;
+		while (iCommandEnd > iCommandStart && _pData[iCommandEnd - 1] != ')')
+			--iCommandEnd;
+
+		if (iCommandEnd <= iCommandStart + 1)
+			return false;
+
+		o_ProcessID = NMib::NStr::CStr(_pData, iCommandStart).f_Trim().f_ToIntExact(int32(-1));
+		if (o_ProcessID < 0)
+			return false;
+
+		o_Command = NMib::NStr::CStr(_pData + iCommandStart + 1, iCommandEnd - iCommandStart - 2);
+		o_Fields.f_SetConstPtr(_pData + iCommandEnd, _Len - iCommandEnd);
+
+		return true;
+	}
+}
+
 bool NMib::NProcess::NPlatform::fg_Process_IsRunning(umint _ProcessID)
 {
 	try
@@ -28,21 +55,24 @@ bool NMib::NProcess::NPlatform::fg_Process_IsRunning(umint _ProcessID)
 
 		auto FileData = NMib::NPlatform::fg_ReadProcFSNonTracked(FileName);
 
-		NMib::NStr::CStrPtr Data;
-		Data.f_SetConstPtr(FileData.f_GetArray(), FileData.f_GetLen());
-
-		aint nParsed;
 		int32 ProcessID = 0;
 		NMib::NStr::CStr Command;
+		NMib::NStr::CStrPtr Fields;
+		if (!fg_SplitProcStat(FileData.f_GetArray(), FileData.f_GetLen(), ProcessID, Command, Fields))
+			return false;
+
+		aint nParsed;
 		NMib::NStr::CStr State;
 
-		(NMib::NStr::CStrPtr::CParse("{} ({}) {} ") >> ProcessID >> Command >> State).f_Parse(Data, nParsed);
+		(NMib::NStr::CStrPtr::CParse(" {} ") >> State).f_Parse(Fields, nParsed);
 
-		if (nParsed != 3)
+		if (nParsed != 1)
 			return false;
 
-		if (State == "Z")
+		// /proc can still show an exited process as a zombie (Z) or, during reaping, as dead (X or x).
+		if (State == "Z" || State == "X" || State == "x")
 			return false;
+
 		return true;
 	}
 	catch (NException::CException const &)
@@ -106,12 +136,13 @@ namespace
 				{
 					auto FileData = NMib::NPlatform::fg_ReadProcFS(NMib::NStr::CFStr256::CFormat("/proc/{}/stat") << ProcessID);
 
-					NMib::NStr::CStrPtr Data;
-					Data.f_SetConstPtr(FileData.f_GetArray(), FileData.f_GetLen());
-
-					aint nParsed;
 					int32 ParsedProcessID = 0;
 					NMib::NStr::CStr Command;
+					NMib::NStr::CStrPtr Fields;
+					if (!fg_SplitProcStat(FileData.f_GetArray(), FileData.f_GetLen(), ParsedProcessID, Command, Fields))
+						continue;
+
+					aint nParsed;
 					NMib::NStr::CStr State;
 					int32 ParentProcessID = 0;
 					int32 ProcessGroupID = 0;
@@ -134,9 +165,7 @@ namespace
 					uint64 StartTime = 0;
 
 					(
-						NMib::NStr::CStrPtr::CParse("{} ({}) {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} ")
-						>> ParsedProcessID
-						>> Command
+						NMib::NStr::CStrPtr::CParse(" {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} ")
 						>> State
 						>> ParentProcessID
 						>> ProcessGroupID
@@ -158,9 +187,9 @@ namespace
 						>> IntervalTimerValue
 						>> StartTime
 					)
-					.f_Parse(Data, nParsed);
+					.f_Parse(Fields, nParsed);
 
-					if (nParsed == 22)
+					if (nParsed == 20)
 					{
 						auto &New = Return.f_Insert();
 						New.m_ProcessID = ParsedProcessID;
