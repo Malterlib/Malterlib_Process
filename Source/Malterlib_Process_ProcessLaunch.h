@@ -218,7 +218,7 @@ namespace NMib::NProcess
 
 	struct CProcessLaunch
 	{
-		CProcessLaunch(CProcessLaunchParams const &_Params, EProcessLaunchCloseFlag _DestructFlags);
+		CProcessLaunch(DMibKeepsArgument CProcessLaunchParams const &_Params, EProcessLaunchCloseFlag _DestructFlags);
 		~CProcessLaunch();
 		CProcessLaunch(CProcessLaunch &&_Other);
 
