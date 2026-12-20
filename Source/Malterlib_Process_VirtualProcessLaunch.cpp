@@ -311,7 +311,7 @@ namespace NMib::NProcess
 		return nullptr;
 	}
 
-	CVirtualProcessLaunch_Default::CVirtualProcessLaunch_Default(CProcessLaunchParams const &_Params, EProcessLaunchCloseFlag _DestructFlags)
+	CVirtualProcessLaunch_Default::CVirtualProcessLaunch_Default(DMibKeepsArgument CProcessLaunchParams const &_Params, EProcessLaunchCloseFlag _DestructFlags)
 		: mp_Launch(_Params, _DestructFlags)
 		, mp_bCreatedProcessGroup(_Params.m_bCreateNewProcessGroup)
 	{
