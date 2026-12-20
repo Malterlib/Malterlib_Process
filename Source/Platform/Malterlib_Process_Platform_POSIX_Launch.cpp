@@ -709,9 +709,9 @@ namespace NMib::NProcess::NPlatform
 				ParametersList.f_Insert(WorkingDirectory.f_GetStrUniqueWritable());
 
 				if (mp_LastLaunchOptions.m_bCopyRootToSandbox)
-					ParametersList.f_Insert((char *)"1");
+					ParametersList.f_Insert(Parameters.f_Insert("1").f_GetStrUniqueWritable());
 				else
-					ParametersList.f_Insert((char *)"0");
+					ParametersList.f_Insert(Parameters.f_Insert("0").f_GetStrUniqueWritable());
 
 				ParametersList.f_Insert(ProgramToLaunch.f_GetStrUniqueWritable());
 			}
@@ -731,8 +731,8 @@ namespace NMib::NProcess::NPlatform
 					ProgramToLaunchCopy = ProgramToLaunch;
 					ProgramToLaunch = "/bin/launchctl";
 
-					ParametersList.f_Insert((char *)"/bin/launchctl");
-					ParametersList.f_Insert((char *)"asuser");
+					ParametersList.f_Insert(Parameters.f_Insert("/bin/launchctl").f_GetStrUniqueWritable());
+					ParametersList.f_Insert(Parameters.f_Insert("asuser").f_GetStrUniqueWritable());
 					ParametersList.f_Insert(UserIDForLaunch.f_GetStrUniqueWritable());
 					ParametersList.f_Insert(ProgramToLaunchCopy.f_GetStrUniqueWritable());
 				}
