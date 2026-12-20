@@ -349,7 +349,7 @@ namespace NMib::NProcess
 			}
 
 #if (DMibSysLogSeverities) != 0
-			static NMib::NLog::CSysLogCatScope fs_LogScope(NStr::CStr const &_LogName)
+			static NMib::NLog::CSysLogCatScope fs_LogScope(DMibKeepsArgument NStr::CStr const &_LogName)
 			{
 				return NMib::NLog::CSysLogCatScope{NMib::fg_GetSys()->f_GetLogger(), _LogName};
 			}
