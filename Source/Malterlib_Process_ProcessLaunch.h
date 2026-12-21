@@ -304,7 +304,14 @@ namespace NMib::NProcess
 		;
 		static NStr::CStr fs_LaunchTool(NStr::CStr const &_Executable, NContainer::TCVector<NStr::CStr> const &_Params, CProcessLaunchParams const &_LaunchParams = CProcessLaunchParams());
 
-		static umint fs_KillProcesses(NFunction::TCFunction<bool (CProcessInfo const &_ProcessInfo)> const &_fProcessFilter, EProcessInfoFlag _InfoFlags, fp64 _Timeout = 30.0);
+		static auto fs_KillProcesses
+			(
+				DMibRunsGivenFunctionInPlace NFunction::TCFunction<bool (CProcessInfo const &_ProcessInfo)> const &_fProcessFilter
+				, EProcessInfoFlag _InfoFlags
+				, fp64 _Timeout = 30.0
+			)
+			-> umint
+		;
 		static umint fs_KillProcessesInDirectory(NStr::CStr const &_NamePattern, NStr::CStr const &_ArgsPattern = {}, NStr::CStr const &_Directory = {}, fp64 _Timeout = 30.0);
 
 	private:

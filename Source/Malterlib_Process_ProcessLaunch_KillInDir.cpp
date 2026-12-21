@@ -9,7 +9,8 @@ namespace NMib::NProcess
 {
 	namespace
 	{
-		NContainer::TCVector<umint> fg_GetProcesses(NFunction::TCFunction<bool (CProcessInfo const &_ProcessInfo)> const &_fProcessFilter, EProcessInfoFlag _InfoFlags)
+		auto fg_GetProcesses(DMibRunsGivenFunctionInPlace NFunction::TCFunction<bool (CProcessInfo const &_ProcessInfo)> const &_fProcessFilter, EProcessInfoFlag _InfoFlags)
+			-> NContainer::TCVector<umint>
 		{
 			NContainer::TCVector<umint> Return;
 			NContainer::TCVector<CProcessInfo> Processes = NPlatform::fg_Process_Enum(_InfoFlags);
@@ -30,7 +31,13 @@ namespace NMib::NProcess
 		}
 	}
 
-	umint CProcessLaunch::fs_KillProcesses(NFunction::TCFunction<bool (CProcessInfo const &_ProcessInfo)> const &_fProcessFilter, EProcessInfoFlag _InfoFlags, fp64 _Timeout)
+	auto CProcessLaunch::fs_KillProcesses
+		(
+			DMibRunsGivenFunctionInPlace NFunction::TCFunction<bool (CProcessInfo const &_ProcessInfo)> const &_fProcessFilter
+			, EProcessInfoFlag _InfoFlags
+			, fp64 _Timeout
+		)
+		-> umint
 	{
 		using namespace NMib::NStr;
 
