@@ -33,7 +33,7 @@ namespace NMib::NProcess
 
 		static auto fs_Create
 			(
-				NFunction::TCFunctionMovable<void (EStdInReaderOutputType _Type, NStr::CStrIO const &_Input)> &&_fOnReceiveInput
+				DMibReturnsPart() NFunction::TCFunctionMovable<void (EStdInReaderOutputType _Type, NStr::CStrIO const &_Input)> &&_fOnReceiveInput
 				, EStdInReaderFlag _Flags = EStdInReaderFlag_None
 				, DMibReturnsPart() NFunction::TCFunctionMovable<void (NFunction::TCFunctionMovable<void ()> &&_fFunctor)> &&_fDispatcher = {}
 			)
@@ -41,7 +41,7 @@ namespace NMib::NProcess
 		;
 		static auto fs_CreateBinary
 			(
-				NFunction::TCFunctionMovable<void (EStdInReaderOutputType _Type, NContainer::CIOByteVector const &_Input, NStr::CStr const &_Error)> &&_fOnReceiveInput
+				DMibReturnsPart() NFunction::TCFunctionMovable<void (EStdInReaderOutputType _Type, NContainer::CIOByteVector const &_Input, NStr::CStr const &_Error)> &&_fOnReceiveInput
 				, EStdInReaderFlag _Flags = EStdInReaderFlag_None
 				, DMibReturnsPart() NFunction::TCFunctionMovable<void (NFunction::TCFunctionMovable<void ()> &&_fFunctor)> &&_fDispatcher = {}
 			)
