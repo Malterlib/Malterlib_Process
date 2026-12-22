@@ -64,6 +64,8 @@ namespace
 				CLaunchLifetime Lifetime;
 				NContainer::TCThreadSafeQueue<NFunction::TCFunction<void ()>> Dispatch;
 				NThread::CEventAutoReset Changed;
+				bool bCompleted = false;
+				bool bLaunchFailed = false;
 				CProcessLaunchHandler Handler;
 				auto Cleanup = g_OnScopeExit / [&]
 					{
@@ -71,8 +73,6 @@ namespace
 					}
 				;
 
-				bool bCompleted = false;
-				bool bLaunchFailed = false;
 				CProcessLaunchParams Params;
 				Params.m_Target = bFail ? NFile::CFile::fs_GetProgramDirectory() / "missing-reap-test-executable" : NFile::CFile::fs_GetProgramPath();
 				Params.m_Parameters = "--std-out-exit 0";
