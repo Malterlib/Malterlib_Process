@@ -94,11 +94,13 @@ namespace NMib::NProcess::NPlatform
 		virtual bool f_DestroyThread() override;
 		void fp_DestroyPipe(int &_Handle);
 		NStr::CStr fp_SendStdIn(void const *_pData, umint _nBytes);
+		void fp_CancelStdInWrites();
 		void fp_ReportStdInErrors(bool _bLast);
 		void fp_RedirectOutput(bool _bWaitForEOF);
 		bool fp_SignalLocked(int _Signal, bool _bGroup, NStr::CStr &o_Errors);
-		NStr::CStr fp_SendPendingSignals();
+		NStr::CStr fp_SendPendingSignals(bool _bStarted);
 		bool fp_IsOutputPaused();
+		EProcessLaunchCloseFlag fp_CloseTermination(EProcessLaunchCloseFlag _Flags) const;
 		bool fp_ShouldPauseOutput();
 		auto fp_CountUnhandled(umint _nBytes) -> NStorage::TCSharedPointer<NPrivate::CUnhandledOutput::CBytes>;
 		static umint fsp_PipeOutputBytes(int _FileDes);
@@ -120,6 +122,7 @@ namespace NMib::NProcess::NPlatform
 		NTime::CStopwatch mp_TimeSinceStart;
 
 		NMib::NProcess::CProcessLaunchParams mp_LastLaunchOptions;
+		bool mp_bSandboxed = false;                                                // f_Close needs a separate copy because the launch thread can modify adjacent bit fields.
 		NStorage::TCSharedPointer<NPrivate::CUnhandledOutput> mp_pUnhandledOutput; // Callbacks may outlive the launch thread and share this counter.
 
 		NAtomic::TCAtomic<pid_t> mp_ProcessID;
@@ -130,6 +133,7 @@ namespace NMib::NProcess::NPlatform
 		bool mp_bCloseRequested = false;                        // An explicit close can request termination before execve.
 		bool mp_bOutputWithoutPausing = false;
 		bool mp_bTreeTerminated = false;                        // The launch thread still needs to measure the bytes left in the pipes.
+		bool mp_bOutputEndsAtTermination = false;               // Stop after the final read even if descendants keep the pipes open.
 		umint mp_nOutputBytesWithoutPausing = 0;                // A nonzero count bypasses the pause. The next read can exceed the remaining count.
 		bool mp_bStdErrFirst = false;                           // Read stderr first after observing a new pause while draining stdout.
 		bool mp_bOutputPaused = false;                          // Only the launch thread tracks pause transitions.
@@ -137,6 +141,7 @@ namespace NMib::NProcess::NPlatform
 		NAtomic::TCAtomic<uint32> mp_bReaped;                   // Once the process is reaped its ID can be given to another process
 		NThread::CMutual mp_ReapLock;                           // This lock prevents wait4 from freeing the process ID during a signal or a tree lookup.
 		bool mp_bProcessIDPublished = false;                    // Queue signals under mp_ReapLock until startup finishes.
+		bool mp_bLaunchedProcess = false;                       // Under mp_ReapLock, distinguish startup failure from success without a process ID.
 		NContainer::TCVector<CPendingSignal> mp_PendingSignals; // mp_ReapLock protects this queue.
 
 		CSharedLimiter mp_pCPULimiter;
@@ -155,6 +160,10 @@ namespace NMib::NProcess::NPlatform
 
 		int mp_WakeupPipeRead;
 		int mp_WakeupPipeWrite;
+
+		int mp_StdInCancelPipeRead = -1; // The launch thread wakes blocked stdin writers through this pipe.
+		int mp_StdInCancelPipeWrite = -1;
+		NAtomic::TCAtomic<bool> mp_bStdInCancelled = false;
 
 		NThread::CMutual mp_StdInErrorLock;
 		NStr::CStr mp_StdInErrors;            // The launch thread delivers these errors alongside other output.

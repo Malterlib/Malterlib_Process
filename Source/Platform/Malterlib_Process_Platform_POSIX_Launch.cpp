@@ -329,6 +329,8 @@ namespace NMib::NProcess::NPlatform
 			DMibLock(mp_NeedTerminationLock);
 			fp_DestroyPipe(mp_WakeupPipeRead);
 			fp_DestroyPipe(mp_WakeupPipeWrite);
+			fp_DestroyPipe(mp_StdInCancelPipeRead);
+			fp_DestroyPipe(mp_StdInCancelPipeWrite);
 		}
 		auto &SubSystem = *g_SubSystem_Process_Platform_POSIX_Launch;
 		{
@@ -1552,17 +1554,24 @@ namespace NMib::NProcess::NPlatform
 			, mc_HeldOutput   // A pause or the other pipe's turn deferred this read.
 		};
 
-		auto fRead = [&](int _FileDes, EProcessLaunchOutputType _OutputType, bool _bHoldOutput) -> EReadEnd
+		// A surviving descendant can keep one pipe full. Limit each pipe separately on the final pass and bypass pauses due to queued output.
+		bool bFinalRead = false;
+
+		auto fRead = [&](int _FileDes, EProcessLaunchOutputType _OutputType, bool _bHoldOutput, umint _nReadLimit) -> EReadEnd
 			{
 				bool bPausedOutput = false;
 				bool bRead = false;
 				bool bWasPaused = false;
 				while (1)
 				{
-					bool bPaused = fp_IsOutputPaused() || _bHoldOutput;
+					bool bPaused = !bFinalRead && (fp_IsOutputPaused() || _bHoldOutput);
 					if (bRead && bPaused && !bWasPaused)
 						bPausedOutput = true;
 					bWasPaused = bPaused;
+
+					// Check for a pause before testing the read limit so the last allowed read can still give the other pipe the next turn.
+					if (_nReadLimit == 0)
+						return bPausedOutput ? EReadEnd::mc_PausedOutput : EReadEnd::mc_NoOutput;
 
 					// Even during a pause, detect EOF if the writer closes an empty pipe.
 					if (bPaused && !fsp_PipeHasEnded(_FileDes))
@@ -1573,7 +1582,7 @@ namespace NMib::NProcess::NPlatform
 						uint8 Buffer[4096];
 
 						ssize_t ReadBytes;
-						ReadBytes = read(_FileDes, Buffer, 4096);
+						ReadBytes = read(_FileDes, Buffer, fg_Min(umint(4096), _nReadLimit));
 
 						if (ReadBytes == -1)
 						{
@@ -1587,6 +1596,7 @@ namespace NMib::NProcess::NPlatform
 							return EReadEnd::mc_EndOfFile;
 
 						bRead = true;
+						_nReadLimit -= umint(ReadBytes);
 						mp_nOutputBytesWithoutPausing -= fg_Min(mp_nOutputBytesWithoutPausing, umint(ReadBytes));
 
 						if (mp_LastLaunchOptions.m_bEnableStdRedirection)
@@ -1660,6 +1670,7 @@ namespace NMib::NProcess::NPlatform
 
 				// The process has exited, so the output is held open by descendants, which a tree termination ends
 				bool bTerminateTree = false;
+				bool bOutputEnds = false;
 				{
 					DMibLock(mp_NeedTerminationLock);
 					if (mp_NeedTermination & EProcessLaunchCloseFlag_TerminateProcessTree)
@@ -1667,14 +1678,29 @@ namespace NMib::NProcess::NPlatform
 						mp_NeedTermination = mp_NeedTermination & ~EProcessLaunchCloseFlag_TerminateProcessTree;
 						bTerminateTree = true;
 					}
+					bOutputEnds = mp_bOutputEndsAtTermination;
 				}
 
 				if (bTerminateTree)
 				{
 					NStr::CStr Errors;
-					if (!f_TerminateTree(Errors))
+					bool bTerminated = f_TerminateTree(Errors);
+					if (bTerminated)
+						bOutputEnds = true;
+					if (!bTerminated || !Errors.f_IsEmpty())
 						fp_OnOutput(EProcessLaunchOutputType_TerminateMessage, Errors);
 				}
+
+				// Limit each pass so a busy writer cannot delay the next check for termination. On the final pass, allow 64 KiB per pipe beyond
+				// the bytes already available to cover writes in progress.
+				umint nStdOutReadLimit = 1024 * 1024;
+				umint nStdErrReadLimit = 1024 * 1024;
+				if (bOutputEnds)
+				{
+					nStdOutReadLimit = fsp_PipeOutputBytes(mp_StdoutRead) + 64 * 1024;
+					nStdErrReadLimit = fsp_PipeOutputBytes(mp_StderrRead) + 64 * 1024;
+				}
+				bFinalRead = bOutputEnds;
 
 				fReadBoth
 					(
@@ -1683,7 +1709,7 @@ namespace NMib::NProcess::NPlatform
 							if (bStdOutEof)
 								return EReadEnd::mc_NoOutput;
 
-							auto ReadEnd = fRead(mp_StdoutRead, EProcessLaunchOutputType_StdOut, _bHoldOutput);
+							auto ReadEnd = fRead(mp_StdoutRead, EProcessLaunchOutputType_StdOut, _bHoldOutput, nStdOutReadLimit);
 							if (ReadEnd == EReadEnd::mc_EndOfFile)
 								bStdOutEof = true;
 							return ReadEnd;
@@ -1693,13 +1719,36 @@ namespace NMib::NProcess::NPlatform
 							if (bStdErrEof)
 								return EReadEnd::mc_NoOutput;
 
-							auto ReadEnd = fRead(mp_StderrRead, EProcessLaunchOutputType_StdErr, _bHoldOutput);
+							auto ReadEnd = fRead(mp_StderrRead, EProcessLaunchOutputType_StdErr, _bHoldOutput, nStdErrReadLimit);
 							if (ReadEnd == EReadEnd::mc_EndOfFile)
 								bStdErrEof = true;
 							return ReadEnd;
 						}
 					)
 				;
+
+				// A descendant outside the process group can keep a pipe open indefinitely. Stop after the final pass even without EOF.
+				if (bOutputEnds)
+					break;
+			}
+
+			// Handle a pending tree termination even if both pipes reached EOF. f_Close can also attempt termination if the child has
+			// been reaped by the time it checks.
+			bool bTerminateTree = false;
+			{
+				DMibLock(mp_NeedTerminationLock);
+				if (mp_NeedTermination & EProcessLaunchCloseFlag_TerminateProcessTree)
+				{
+					mp_NeedTermination = mp_NeedTermination & ~EProcessLaunchCloseFlag_TerminateProcessTree;
+					bTerminateTree = true;
+				}
+			}
+
+			if (bTerminateTree)
+			{
+				NStr::CStr Errors;
+				if (!f_TerminateTree(Errors))
+					fp_OnOutput(EProcessLaunchOutputType_TerminateMessage, Errors);
 			}
 		}
 		else
@@ -1712,7 +1761,7 @@ namespace NMib::NProcess::NPlatform
 						if (mp_StdoutRead == -1)
 							return EReadEnd::mc_NoOutput;
 
-						auto ReadEnd = fRead(mp_StdoutRead, EProcessLaunchOutputType_StdOut, _bHoldOutput);
+						auto ReadEnd = fRead(mp_StdoutRead, EProcessLaunchOutputType_StdOut, _bHoldOutput, 1024 * 1024);
 						if (ReadEnd == EReadEnd::mc_EndOfFile)
 							fp_DestroyPipe(mp_StdoutRead);
 						return ReadEnd;
@@ -1722,7 +1771,7 @@ namespace NMib::NProcess::NPlatform
 						if (mp_StderrRead == -1)
 							return EReadEnd::mc_NoOutput;
 
-						auto ReadEnd = fRead(mp_StderrRead, EProcessLaunchOutputType_StdErr, _bHoldOutput);
+						auto ReadEnd = fRead(mp_StderrRead, EProcessLaunchOutputType_StdErr, _bHoldOutput, 1024 * 1024);
 						if (ReadEnd == EReadEnd::mc_EndOfFile)
 							fp_DestroyPipe(mp_StderrRead);
 						return ReadEnd;
@@ -1788,6 +1837,7 @@ namespace NMib::NProcess::NPlatform
 			if (bReaped && (kill(ProcessID, 0) == 0 || errno == EPERM))
 				return bTerminated;
 
+			// A successful group signal makes termination succeed here even if signaling the root failed.
 			if (kill(-ProcessID, SIGKILL) == 0)
 				return true;
 
@@ -1819,7 +1869,13 @@ namespace NMib::NProcess::NPlatform
 	{
 		pid_t ProcessID = mp_ProcessID.f_Load();
 		if (ProcessID <= 0)
-			return true;
+		{
+			if (!mp_bLaunchedProcess)
+				return true;
+
+			o_Errors += "Cannot send a signal because the launched process ID is unavailable";
+			return false;
+		}
 
 		bool bReaped = mp_bReaped.f_Load();
 		if (bReaped && (!_bGroup || kill(ProcessID, 0) == 0 || errno == EPERM))
@@ -1838,11 +1894,12 @@ namespace NMib::NProcess::NPlatform
 	}
 
 	// Publish the startup result and send queued signals under the same lock so later signals cannot overtake them.
-	NStr::CStr CPOSIXLaunchContext::fp_SendPendingSignals()
+	NStr::CStr CPOSIXLaunchContext::fp_SendPendingSignals(bool _bStarted)
 	{
 		NStr::CStr Errors;
 		DMibLock(mp_ReapLock);
 		mp_bProcessIDPublished = true;
+		mp_bLaunchedProcess = _bStarted;
 		for (auto &Pending : mp_PendingSignals)
 		{
 			NStr::CStr Error;
@@ -1860,7 +1917,7 @@ namespace NMib::NProcess::NPlatform
 		bool bStarted = fp_DoStart(Errors);
 
 		// The launch callback may send a stop request and wait for the child to respond. Signals must reach the child immediately by then.
-		NStr::CStr SignalErrors = fp_SendPendingSignals();
+		NStr::CStr SignalErrors = fp_SendPendingSignals(bStarted);
 
 		fp_OnLaunched(Errors, bStarted ? (void *)(umint)mp_ProcessID.f_Load() : nullptr, bStarted);
 
@@ -1920,6 +1977,10 @@ namespace NMib::NProcess::NPlatform
 
 			pollfd ToPoll[4] = {};
 
+			// If the loop continues after a close attempts tree termination or an explicit termination succeeds, poll for child exit
+			// even when descendants hold the pipes open without writing.
+			bool bTreeTerminated = false;
+
 			while (true)
 			{
 				// Skip pipes with unread data during a pause to avoid waking repeatedly. Watch empty pipes for EOF and the child for exit so wait4
@@ -1934,7 +1995,7 @@ namespace NMib::NProcess::NPlatform
 					fg_AddReadPoll(ToPoll, nPoll, mp_StderrRead);
 
 				bool bPipesEnded = mp_StdoutRead == -1 && mp_StderrRead == -1;
-				bool bWaitForExit = bPipesEnded || bOutputPaused || bExitSignaled;
+				bool bWaitForExit = bPipesEnded || bOutputPaused || bTreeTerminated || bExitSignaled;
 				int iExitPoll = -1;
 				int Timeout = -1;
 				if (bWaitForExit)
@@ -2013,6 +2074,11 @@ namespace NMib::NProcess::NPlatform
 						mp_bReaped.f_Store(1);
 				}
 
+				// A descendant can keep stdin open without reading. Wake the writer before reporting the exit or its cause, since either callback
+				// can close stdin and need the pipe lock held by the writer.
+				if (WaitResult > 0)
+					fp_CancelStdInWrites();
+
 				if (WaitResult == -1)
 				{
 					bExited = true;
@@ -2077,6 +2143,8 @@ namespace NMib::NProcess::NPlatform
 						NeedTermination = mp_NeedTermination;
 						bNeedWait = mp_bNeedWait;
 						bClosed = mp_bClosed;
+						if (mp_bOutputEndsAtTermination)
+							bTreeTerminated = true;
 
 						// Resuming output can wake this loop again. A single close must send SIGTERM only once.
 						if (bClosed)
@@ -2092,8 +2160,14 @@ namespace NMib::NProcess::NPlatform
 							{
 								if ((NeedTermination & EProcessLaunchCloseFlag_TerminateProcessTree) || mp_LastLaunchOptions.m_bSandboxed)
 								{
-									if (!f_TerminateTree(TempRet))
-										bNeedWait = false;
+									bTreeTerminated = true;
+
+									// A failed attempt leaves the request pending. The launcher can retry it after reaping the child.
+									if (f_TerminateTree(TempRet))
+									{
+										DMibLock(mp_NeedTerminationLock);
+										mp_bOutputEndsAtTermination = true;
+									}
 								}
 								else
 								{
@@ -2138,7 +2212,10 @@ namespace NMib::NProcess::NPlatform
 			fcntl(mp_StdoutRead, F_SETFL, 0);
 		if (mp_StderrRead != -1)
 			fcntl(mp_StderrRead, F_SETFL, 0);*/
+		// When there is no child to reap, as with some elevated macOS launches, EOF may be the only indication of exit. Keep stdin
+		// writable until the final read finishes in that case.
 		fp_RedirectOutput(bExited);
+		fp_CancelStdInWrites();
 		fp_ReportStdInErrors(true);
 
 		if (bExited)
@@ -2146,6 +2223,7 @@ namespace NMib::NProcess::NPlatform
 			if (mp_LastLaunchOptions.m_fOnStateChange)
 				fp_OnExit(ExitCode);
 		}
+
 		fp_Close();
 		return 0;
 	}
@@ -2220,6 +2298,7 @@ namespace NMib::NProcess::NPlatform
 	{
 		DMibLock(mp_NeedTerminationLock);
 		mp_bTreeTerminated = true;
+		mp_bOutputEndsAtTermination = true;
 		fp_Wakeup();
 	}
 
@@ -2357,6 +2436,7 @@ namespace NMib::NProcess::NPlatform
 	bool CPOSIXLaunchContext::f_Open(CProcessLaunchParams const &_Options, NStorage::TCSharedPointer<NPrivate::CUnhandledOutput> &&_pUnhandledOutput)
 	{
 		mp_LastLaunchOptions = _Options;
+		mp_bSandboxed = _Options.m_bSandboxed;
 		mp_pUnhandledOutput = fg_Move(_pUnhandledOutput);
 		return true;
 	}
@@ -2379,6 +2459,11 @@ namespace NMib::NProcess::NPlatform
 		fcntl(mp_WakeupPipeRead, F_SETFL, fcntl(mp_WakeupPipeRead, F_GETFL) | O_NONBLOCK);
 		fcntl(mp_WakeupPipeWrite, F_SETFL, fcntl(mp_WakeupPipeWrite, F_GETFL) | O_NONBLOCK);
 
+		if (!fg_CreatePipe(mp_StdInCancelPipeRead, mp_StdInCancelPipeWrite))
+			DMibError(NStr::CStrNonTracked(NMib::NPlatform::fg_FormatErrno("pipe while setting up cancellation of stdin writes", errno)));
+
+		fcntl(mp_StdInCancelPipeWrite, F_SETFL, fcntl(mp_StdInCancelPipeWrite, F_GETFL) | O_NONBLOCK);
+
 		if (mp_LastLaunchOptions.m_bThreaded)
 		{
 			m_RefCount.f_Increase(DIfRefCountDebugging(m_DebugSelfThreadRef));
@@ -2399,7 +2484,7 @@ namespace NMib::NProcess::NPlatform
 		{
 			{
 				DMibLock(mp_NeedTerminationLock);
-				mp_NeedTermination = (_Flags & (EProcessLaunchCloseFlag_TerminateProcess | EProcessLaunchCloseFlag_TerminateProcessTree | EProcessLaunchCloseFlag_StopProcess));
+				mp_NeedTermination = fp_CloseTermination(_Flags);
 				if (_Flags & (EProcessLaunchCloseFlag_LingerUntilDone | EProcessLaunchCloseFlag_BlockOnExit))
 					mp_bNeedWait = true;
 				// The caller runs the launch loop and may also handle output. Waiting for the caller to handle queued output would deadlock.
@@ -2411,12 +2496,23 @@ namespace NMib::NProcess::NPlatform
 		return true;
 	}
 
+	// In a sandbox, a close with TerminateProcess also requests tree termination so the launch can reach descendants after reaping the child.
+	EProcessLaunchCloseFlag CPOSIXLaunchContext::fp_CloseTermination(EProcessLaunchCloseFlag _Flags) const
+	{
+		auto NeedTermination = _Flags & (EProcessLaunchCloseFlag_TerminateProcess | EProcessLaunchCloseFlag_TerminateProcessTree | EProcessLaunchCloseFlag_StopProcess);
+		if (mp_bSandboxed && (NeedTermination & EProcessLaunchCloseFlag_TerminateProcess))
+			NeedTermination = NeedTermination | EProcessLaunchCloseFlag_TerminateProcessTree;
+
+		return NeedTermination;
+	}
+
 	void CPOSIXLaunchContext::f_Close(EProcessLaunchCloseFlag _Flags)
 	{
+		auto NeedTermination = fp_CloseTermination(_Flags);
 		bool bNeedWait;
 		{
 			DMibLock(mp_NeedTerminationLock);
-			mp_NeedTermination = (_Flags & (EProcessLaunchCloseFlag_TerminateProcess | EProcessLaunchCloseFlag_TerminateProcessTree | EProcessLaunchCloseFlag_StopProcess));
+			mp_NeedTermination = NeedTermination;
 			if (_Flags & (EProcessLaunchCloseFlag_LingerUntilDone | EProcessLaunchCloseFlag_BlockOnExit))
 				mp_bNeedWait = true;
 			mp_bClosed = true;
@@ -2426,7 +2522,7 @@ namespace NMib::NProcess::NPlatform
 		}
 
 		// The launch thread can be done with a process that has exited while descendants live on
-		if ((_Flags & EProcessLaunchCloseFlag_TerminateProcessTree) && mp_bReaped.f_Load())
+		if ((NeedTermination & EProcessLaunchCloseFlag_TerminateProcessTree) && mp_bReaped.f_Load())
 		{
 			NStr::CStr Errors;
 			f_TerminateTree(Errors);
@@ -2451,8 +2547,14 @@ namespace NMib::NProcess::NPlatform
 			if (mp_StdinWrite == -1)
 				return {};
 
+			// Wait in poll so cancellation can wake a writer when the pipe is full.
+			int Flags = fcntl(mp_StdinWrite, F_GETFL);
+			if (Flags != -1 && !(Flags & O_NONBLOCK))
+				fcntl(mp_StdinWrite, F_SETFL, Flags | O_NONBLOCK);
+
+			// Check cancellation even when a descendant keeps draining stdin and write never has to wait.
 			uint8 const *pData = (uint8 const *)_pData;
-			while (_nBytes)
+			while (_nBytes && !mp_bStdInCancelled.f_Load())
 			{
 				ssize_t nWritten = write(mp_StdinWrite, pData, _nBytes);
 				if (nWritten < 0)
@@ -2463,10 +2565,12 @@ namespace NMib::NProcess::NPlatform
 
 					if (WriteErrNo == EAGAIN || WriteErrNo == EWOULDBLOCK)
 					{
-						pollfd ToPoll = {};
-						ToPoll.fd = mp_StdinWrite;
-						ToPoll.events = POLLOUT;
-						if (poll(&ToPoll, 1, -1) == -1)
+						pollfd ToPoll[2] = {};
+						ToPoll[0].fd = mp_StdinWrite;
+						ToPoll[0].events = POLLOUT;
+						ToPoll[1].fd = mp_StdInCancelPipeRead;
+						ToPoll[1].events = POLLRDNORM;
+						if (poll(ToPoll, 2, -1) == -1)
 						{
 							int PollErrNo = errno;
 							if (PollErrNo != EINTR)
@@ -2475,6 +2579,7 @@ namespace NMib::NProcess::NPlatform
 								break;
 							}
 						}
+
 						continue;
 					}
 
@@ -2505,6 +2610,17 @@ namespace NMib::NProcess::NPlatform
 		}
 
 		return Error;
+	}
+
+	// Leave the cancellation byte in the pipe so a writer entering poll just after cancellation also wakes.
+	void CPOSIXLaunchContext::fp_CancelStdInWrites()
+	{
+		if (mp_bStdInCancelled.f_Exchange(true))
+			return;
+
+		ch8 Cancel = 0;
+		while (write(mp_StdInCancelPipeWrite, &Cancel, sizeof(Cancel)) == -1 && errno == EINTR)
+			;
 	}
 
 	void CPOSIXLaunchContext::fp_ReportStdInErrors(bool _bLast)
