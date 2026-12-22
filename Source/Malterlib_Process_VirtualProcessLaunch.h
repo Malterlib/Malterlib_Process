@@ -104,9 +104,7 @@ namespace NMib::NProcess
 		CProcessLaunchHandler();
 		~CProcessLaunchHandler();
 
-		auto f_AddLaunch(DMibKeepsArgument CProcessLaunchParams const &_Params, bool _bDelayOutput, FVirtualProcessLaunchFactory const &_fLaunchFactory = FVirtualProcessLaunchFactory())
-			-> CLaunchInfo *
-		;
+		auto f_AddLaunch(CProcessLaunchParams const &_Params, bool _bDelayOutput, FVirtualProcessLaunchFactory const &_fLaunchFactory = FVirtualProcessLaunchFactory()) -> CLaunchInfo *;
 
 		void f_TerminateAll
 			(

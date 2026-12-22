@@ -94,7 +94,7 @@ namespace NMib::NProcess
 		mp_LaunchParams.m_fOnStateChange.f_Clear();
 	}
 
-	auto CProcessLaunchHandler::f_AddLaunch(DMibKeepsArgument CProcessLaunchParams const &_Params, bool _bDelayOutput, FVirtualProcessLaunchFactory const &_fLaunchFactory)
+	auto CProcessLaunchHandler::f_AddLaunch(CProcessLaunchParams const &_Params, bool _bDelayOutput, FVirtualProcessLaunchFactory const &_fLaunchFactory)
 		-> CProcessLaunchHandler::CLaunchInfo *
 	{
 		auto pInfo = &mp_Launches.f_Insert(fg_Construct(_Params, _fLaunchFactory));
