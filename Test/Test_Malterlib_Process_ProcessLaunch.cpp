@@ -417,10 +417,14 @@ namespace
 
 				NMib::NContainer::TCThreadSafeQueue<NMib::NFunction::TCFunction<void ()>> DispatchQueue;
 
-				Params.m_fDispatcher = [&](NMib::NFunction::TCFunction<void ()> const &_fToDispatch)
-					{
-						DispatchQueue.f_Push(_fToDispatch);
-					}
+				NMib::TCScopedValue SetDispatcher
+					(
+						Params.m_fDispatcher
+						, [&](NMib::NFunction::TCFunction<void ()> const &_fToDispatch)
+						{
+							DispatchQueue.f_Push(_fToDispatch);
+						}
+					)
 				;
 
 				{
@@ -740,10 +744,14 @@ namespace
 
 					NMib::NContainer::TCThreadSafeQueue<NMib::NFunction::TCFunction<void ()>> DispatchQueue;
 
-					Params.m_fDispatcher = [&](NMib::NFunction::TCFunction<void ()> const &_fToDispatch)
-						{
-							DispatchQueue.f_Push(_fToDispatch);
-						}
+					NMib::TCScopedValue SetDispatcher
+						(
+							Params.m_fDispatcher
+							, [&](NMib::NFunction::TCFunction<void ()> const &_fToDispatch)
+							{
+								DispatchQueue.f_Push(_fToDispatch);
+							}
+						)
 					;
 
 					if (NMib::NFile::CFile::fs_FileExists(TestFilePath))
@@ -1041,10 +1049,14 @@ namespace
 
 					NMib::NContainer::TCThreadSafeQueue<NMib::NFunction::TCFunction<void ()>> DispatchQueue;
 
-					Params.m_fDispatcher = [&](NMib::NFunction::TCFunction<void ()> const &_fToDispatch)
-						{
-							DispatchQueue.f_Push(_fToDispatch);
-						}
+					NMib::TCScopedValue SetDispatcher
+						(
+							Params.m_fDispatcher
+							, [&](NMib::NFunction::TCFunction<void ()> const &_fToDispatch)
+							{
+								DispatchQueue.f_Push(_fToDispatch);
+							}
+						)
 					;
 
 					{
@@ -1148,10 +1160,14 @@ namespace
 
 					NMib::NContainer::TCThreadSafeQueue<NMib::NFunction::TCFunction<void ()>> DispatchQueue;
 
-					Params.m_fDispatcher = [&](NMib::NFunction::TCFunction<void ()> const &_fToDispatch)
-						{
-							DispatchQueue.f_Push(_fToDispatch);
-						}
+					NMib::TCScopedValue SetDispatcher
+						(
+							Params.m_fDispatcher
+							, [&](NMib::NFunction::TCFunction<void ()> const &_fToDispatch)
+							{
+								DispatchQueue.f_Push(_fToDispatch);
+							}
+						)
 					;
 
 					{
@@ -1236,10 +1252,14 @@ namespace
 
 						NMib::NContainer::TCThreadSafeQueue<NMib::NFunction::TCFunction<void ()>> DispatchQueue;
 
-						Params.m_fDispatcher = [&](NMib::NFunction::TCFunction<void ()> const &_fToDispatch)
-							{
-								DispatchQueue.f_Push(_fToDispatch);
-							}
+						NMib::TCScopedValue SetDispatcher
+							(
+								Params.m_fDispatcher
+								, [&](NMib::NFunction::TCFunction<void ()> const &_fToDispatch)
+								{
+									DispatchQueue.f_Push(_fToDispatch);
+								}
+							)
 						;
 
 						{
@@ -1814,10 +1834,14 @@ namespace
 					DMibLock(Lock);
 					FailedMessage.f_Clear();
 				}
-				Params.m_fDispatcher = [&](NMib::NFunction::TCFunction<void ()> const &_fToDispatch)
-					{
-						DispatchQueue.f_Push(_fToDispatch);
-					}
+				NMib::TCScopedValue SetDispatcher
+					(
+						Params.m_fDispatcher
+						, [&](NMib::NFunction::TCFunction<void ()> const &_fToDispatch)
+						{
+							DispatchQueue.f_Push(_fToDispatch);
+						}
+					)
 				;
 
 				{
@@ -1936,10 +1960,14 @@ namespace
 
 				NMib::NContainer::TCThreadSafeQueue<NMib::NFunction::TCFunction<void ()>> DispatchQueue;
 
-				Params.m_fDispatcher = [&](NMib::NFunction::TCFunction<void ()> const &_fToDispatch)
-					{
-						DispatchQueue.f_Push(_fToDispatch);
-					}
+				NMib::TCScopedValue SetDispatcher
+					(
+						Params.m_fDispatcher
+						, [&](NMib::NFunction::TCFunction<void ()> const &_fToDispatch)
+						{
+							DispatchQueue.f_Push(_fToDispatch);
+						}
+					)
 				;
 
 				{
