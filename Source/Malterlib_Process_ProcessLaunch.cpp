@@ -716,8 +716,8 @@ namespace NMib::NProcess
 		(
 			NMib::NStr::CStr const &_Operation
 			, NMib::NStr::CStr const &_File
-			, NFunction::TCFunction<void (CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)> const &_fOnStateChange
-			, NFunction::TCFunction<void (NFunction::TCFunction<void ()> const &_fFunctor)> const &_fDispatcher
+			, DMibReturnsPart() NFunction::TCFunction<void (CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)> const &_fOnStateChange
+			, DMibReturnsPart() NFunction::TCFunction<void (NFunction::TCFunction<void ()> const &_fFunctor)> const &_fDispatcher
 		)
 		-> CProcessLaunchParams
 	{
@@ -734,8 +734,8 @@ namespace NMib::NProcess
 		(
 			NMib::NStr::CStr const &_Operation
 			, NMib::NStr::CStr const &_URL
-			, NFunction::TCFunction<void (CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)> const &_fOnStateChange
-			, NFunction::TCFunction<void (NFunction::TCFunction<void ()> const &_fFunctor)> const &_fDispatcher
+			, DMibReturnsPart() NFunction::TCFunction<void (CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)> const &_fOnStateChange
+			, DMibReturnsPart() NFunction::TCFunction<void (NFunction::TCFunction<void ()> const &_fFunctor)> const &_fDispatcher
 		)
 		-> CProcessLaunchParams
 	{
@@ -753,8 +753,8 @@ namespace NMib::NProcess
 			NMib::NStr::CStr const &_Executable
 			, NMib::NStr::CStr const &_Parameters
 			, NMib::NStr::CStr const &_WorkingDirectory
-			, NFunction::TCFunction<void (CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)> const &_fOnStateChange
-			, NFunction::TCFunction<void (NFunction::TCFunction<void ()> const &_fFunctor)> const &_fDispatcher
+			, DMibReturnsPart() NFunction::TCFunction<void (CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)> const &_fOnStateChange
+			, DMibReturnsPart() NFunction::TCFunction<void (NFunction::TCFunction<void ()> const &_fFunctor)> const &_fDispatcher
 		)
 		-> CProcessLaunchParams
 	{
@@ -773,8 +773,8 @@ namespace NMib::NProcess
 			NMib::NStr::CStr const &_Executable
 			, NContainer::TCVector<NMib::NStr::CStr> const &_Parameters
 			, NMib::NStr::CStr const &_WorkingDirectory
-			, NFunction::TCFunction<void (CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)> const &_fOnStateChange
-			, NFunction::TCFunction<void (NFunction::TCFunction<void ()> const &_fFunctor)> const &_fDispatcher
+			, DMibReturnsPart() NFunction::TCFunction<void (CProcessLaunchStateChangeVariant const &_State, fp64 _TimeSinceStart)> const &_fOnStateChange
+			, DMibReturnsPart() NFunction::TCFunction<void (NFunction::TCFunction<void ()> const &_fFunctor)> const &_fDispatcher
 		)
 		-> CProcessLaunchParams
 	{

@@ -35,7 +35,7 @@ namespace
 	{
 		struct CProxiedProcessLaunch
 		{
-			CProxiedProcessLaunch(NMib::NProcess::CProcessLaunchParams const &_Params, NMib::NProcess::EProcessLaunchCloseFlag _Flag, CProcessLaunch_Tests *_pThis);
+			CProxiedProcessLaunch(DMibKeepsArgument NMib::NProcess::CProcessLaunchParams const &_Params, NMib::NProcess::EProcessLaunchCloseFlag _Flag, CProcessLaunch_Tests *_pThis);
 
 			void f_Start();
 			NMib::NProcess::EProcessLaunchCloseFlag f_GetCloseFlags() const;
@@ -80,12 +80,12 @@ namespace
 		void f_EnableClientFailure(bool _bFail);
 
 		template <bool tf_bProxied>
-		auto f_CreateLaunch(NMib::NProcess::CProcessLaunchParams const &_Params, NMib::NProcess::EProcessLaunchCloseFlag _Flag)
+		auto f_CreateLaunch(DMibReturnsPart() NMib::NProcess::CProcessLaunchParams const &_Params, NMib::NProcess::EProcessLaunchCloseFlag _Flag)
 			-> NMib::TCEnableIf<!tf_bProxied, NMib::NStorage::TCUniquePointer<NMib::NProcess::CProcessLaunch>>
 		;
 
 		template <bool tf_bProxied>
-		auto f_CreateLaunch(NMib::NProcess::CProcessLaunchParams const &_Params, NMib::NProcess::EProcessLaunchCloseFlag _Flag)
+		auto f_CreateLaunch(DMibReturnsPart() NMib::NProcess::CProcessLaunchParams const &_Params, NMib::NProcess::EProcessLaunchCloseFlag _Flag)
 			-> NMib::TCEnableIf<tf_bProxied, NMib::NStorage::TCUniquePointer<CProxiedProcessLaunch>>
 		;
 
@@ -154,7 +154,7 @@ namespace
 
 	CProcessLaunch_Tests::CProxiedProcessLaunch::CProxiedProcessLaunch
 		(
-			NMib::NProcess::CProcessLaunchParams const &_Params
+			DMibKeepsArgument NMib::NProcess::CProcessLaunchParams const &_Params
 			, NMib::NProcess::EProcessLaunchCloseFlag _Flag
 			, CProcessLaunch_Tests *_pThis
 		)
@@ -290,14 +290,14 @@ namespace
 	}
 
 	template <bool tf_bProxied>
-	auto CProcessLaunch_Tests::f_CreateLaunch(NMib::NProcess::CProcessLaunchParams const &_Params, NMib::NProcess::EProcessLaunchCloseFlag _Flag)
+	auto CProcessLaunch_Tests::f_CreateLaunch(DMibReturnsPart() NMib::NProcess::CProcessLaunchParams const &_Params, NMib::NProcess::EProcessLaunchCloseFlag _Flag)
 		-> NMib::TCEnableIf<!tf_bProxied, NMib::NStorage::TCUniquePointer<NMib::NProcess::CProcessLaunch>>
 	{
 		return NMib::fg_Construct(_Params, _Flag);
 	}
 
 	template <bool tf_bProxied>
-	auto CProcessLaunch_Tests::f_CreateLaunch(NMib::NProcess::CProcessLaunchParams const &_Params, NMib::NProcess::EProcessLaunchCloseFlag _Flag)
+	auto CProcessLaunch_Tests::f_CreateLaunch(DMibReturnsPart() NMib::NProcess::CProcessLaunchParams const &_Params, NMib::NProcess::EProcessLaunchCloseFlag _Flag)
 		-> NMib::TCEnableIf<tf_bProxied, NMib::NStorage::TCUniquePointer<CProxiedProcessLaunch>>
 	{
 		return NMib::fg_Construct(_Params, _Flag, this);

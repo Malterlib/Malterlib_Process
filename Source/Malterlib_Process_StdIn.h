@@ -35,7 +35,7 @@ namespace NMib::NProcess
 			(
 				NFunction::TCFunctionMovable<void (EStdInReaderOutputType _Type, NStr::CStrIO const &_Input)> &&_fOnReceiveInput
 				, EStdInReaderFlag _Flags = EStdInReaderFlag_None
-				, NFunction::TCFunctionMovable<void (NFunction::TCFunctionMovable<void ()> &&_fFunctor)> &&_fDispatcher = {}
+				, DMibReturnsPart() NFunction::TCFunctionMovable<void (NFunction::TCFunctionMovable<void ()> &&_fFunctor)> &&_fDispatcher = {}
 			)
 			-> CStdInReaderParams
 		;
@@ -43,7 +43,7 @@ namespace NMib::NProcess
 			(
 				NFunction::TCFunctionMovable<void (EStdInReaderOutputType _Type, NContainer::CIOByteVector const &_Input, NStr::CStr const &_Error)> &&_fOnReceiveInput
 				, EStdInReaderFlag _Flags = EStdInReaderFlag_None
-				, NFunction::TCFunctionMovable<void (NFunction::TCFunctionMovable<void ()> &&_fFunctor)> &&_fDispatcher = {}
+				, DMibReturnsPart() NFunction::TCFunctionMovable<void (NFunction::TCFunctionMovable<void ()> &&_fFunctor)> &&_fDispatcher = {}
 			)
 			-> CStdInReaderParams
 		;
