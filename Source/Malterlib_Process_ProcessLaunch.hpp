@@ -72,6 +72,8 @@ namespace NMib::NProcess
 		_Stream << Temp;
 		Temp = m_bConsoleWithoutWindow;
 		_Stream << Temp;
+		Temp = m_bIncludeUserGroups;
+		_Stream << Temp;
 
 		_Stream << m_CPUUsage;
 		_Stream << m_Elevation;
@@ -178,6 +180,14 @@ namespace NMib::NProcess
 		}
 		else
 			m_bConsoleWithoutWindow = Defaults.m_bConsoleWithoutWindow;
+
+		if (Version >= 0x10a)
+		{
+			_Stream >> Temp;
+			m_bIncludeUserGroups = Temp;
+		}
+		else
+			m_bIncludeUserGroups = Defaults.m_bIncludeUserGroups;
 
 		_Stream >> m_CPUUsage;
 		_Stream >> m_Elevation;

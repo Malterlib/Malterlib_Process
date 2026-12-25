@@ -10,6 +10,7 @@
 #include <Mib/Core/PlatformSpecific/PosixFilePath>
 #include <Mib/Core/PlatformSpecific/PosixErrNo>
 #include <Mib/Core/PlatformSpecific/PosixFork>
+#include <Mib/Core/PlatformSpecific/PosixUser>
 #ifdef DPlatformFamily_Linux
 #	include <Mib/Core/PlatformSpecific/LinuxOptional>
 #	include <Mib/Core/PlatformSpecific/LinuxProcFS>
@@ -31,6 +32,7 @@ extern "C"
 #include <string.h>
 #include <sys/types.h>
 #ifdef DPlatformFamily_Linux
+#	include <grp.h>
 #	include <linux/sysctl.h>
 #else
 #	include <sys/sysctl.h>
@@ -647,6 +649,11 @@ namespace NMib::NProcess::NPlatform
 			uid_t RunAsUser = -1;
 			gid_t RunAsGroup = -1;
 
+#ifdef DPlatformFamily_Linux
+			NContainer::TCVector<gid_t> SupplementaryGroups;
+			bool bSetSupplementaryGroups = false;
+#endif
+
 			try
 			{
 				if (mp_LastLaunchOptions.m_bMakeEffectiveUserReal)
@@ -674,6 +681,57 @@ namespace NMib::NProcess::NPlatform
 					}
 					RunAsGroup = GroupID.f_ToInt(gid_t(-1));
 				}
+
+#ifdef DPlatformFamily_Linux
+				// Changing the user keeps the supplementary groups of this process, which are those of a login when root started it from a shell
+				if (!mp_LastLaunchOptions.m_bMakeEffectiveUserReal && !mp_LastLaunchOptions.m_RunAsUser.f_IsEmpty() && geteuid() == 0)
+				{
+					if (mp_LastLaunchOptions.m_bIncludeUserGroups)
+					{
+						NStr::CStr User = mp_LastLaunchOptions.m_RunAsUser;
+
+						NMib::NPlatform::CGetPwUidState State;
+						passwd *pPassword = NMib::NPlatform::fg_Helper_GetPwNam(User.f_GetStr(), State);
+						if (!pPassword)
+						{
+							_Errors += NMib::NStr::CStr::CFormat("Failed to look up user '{}'") << User;
+							return false;
+						}
+
+						if (RunAsGroup == gid_t(-1))
+							RunAsGroup = pPassword->pw_gid;
+
+						// A directory service can find a user by another spelling than the one that groups list as a member
+						User = pPassword->pw_name;
+
+						// The primary group of the user is left out when the process is launched with another group, unless the user is listed as a member
+						int nGroups = 16;
+						while (true)
+						{
+							int nOldGroups = nGroups;
+							SupplementaryGroups.f_SetLen(nGroups);
+							if (getgrouplist(User.f_GetStr(), RunAsGroup, SupplementaryGroups.f_GetArray(), &nGroups) != -1)
+								break;
+
+							if (nGroups <= nOldGroups)
+							{
+								_Errors += NMib::NStr::CStr::CFormat("Failed to get the groups of user '{}'") << User;
+								return false;
+							}
+						}
+						SupplementaryGroups.f_SetLen(nGroups);
+					}
+
+					int nInheritedGroups = getgroups(0, nullptr);
+					if (nInheritedGroups < 0)
+					{
+						_Errors += NMib::NPlatform::fg_FormatErrno("getgroups() when launching as another user", errno);
+						return false;
+					}
+
+					bSetSupplementaryGroups = !SupplementaryGroups.f_IsEmpty() || nInheritedGroups > 0;
+				}
+#endif
 			}
 			catch (NException::CException const &_Exception)
 			{
@@ -735,7 +793,9 @@ namespace NMib::NProcess::NPlatform
 				|| !Chroot.f_IsEmpty()
 				|| (RunAsGroup != gid_t(-1) && !bCanSpawnGID)
 				|| (RunAsUser != uid_t(-1) && !bCanSpawnUID)
-#ifdef DPlatformFamily_macOS
+#ifdef DPlatformFamily_Linux
+				|| bSetSupplementaryGroups
+#elifdef DPlatformFamily_macOS
 				|| (RunAsUser != uid_t(-1) && RunAsUser != uid_t(0) && mp_LastLaunchOptions.m_bLaunchInUserSession)
 #endif
 			;
@@ -939,6 +999,18 @@ namespace NMib::NProcess::NPlatform
 
 				if (Limits)
 					EnvList.f_Insert(Env.f_Insert("MalterlibLaunch_Limits={}"_f << Limits).f_GetStrUniqueWritable());
+
+#ifdef DPlatformFamily_Linux
+				// Only passed when needed, because an older helper refuses what it doesn't know
+				if (bSetSupplementaryGroups)
+				{
+					CStr Groups;
+					for (auto &Group : SupplementaryGroups)
+						fg_AddStrSep(Groups, "{}"_f << uint64(Group), ",");
+
+					EnvList.f_Insert(Env.f_Insert("MalterlibLaunch_SetGroups={}"_f << Groups).f_GetStrUniqueWritable());
+				}
+#endif
 
 				// Group needs to be set first as permissions to change group and user will be lost after setting user
 				if (RunAsGroup != gid_t(-1))
@@ -1277,6 +1349,18 @@ namespace NMib::NProcess::NPlatform
 								NMib::NSys::fg_TerminateProcess(67);
 							}
 						}
+
+#ifdef DPlatformFamily_Linux
+						if (!bNeedsTwoPhaseSpawn && bSetSupplementaryGroups)
+						{
+							if (setgroups(SupplementaryGroups.f_GetLen(), SupplementaryGroups.f_GetArray()))
+							{
+								int ErrNo = errno;
+								DMibConErrOut("{}{\n}", NMib::NPlatform::fg_FormatErrno("setgroups() when setting supplementary groups in forked process", ErrNo));
+								NMib::NSys::fg_TerminateProcess(65);
+							}
+						}
+#endif
 
 						// Group needs to be set first as permissions to change group and user will be lost after setting user
 						if (!bNeedsTwoPhaseSpawn && RunAsGroup != gid_t(-1))

@@ -13,6 +13,7 @@
 #include <Mib/Process/StdInActor>
 #include <Mib/Concurrency/AsyncDestroy>
 #include <Mib/Concurrency/ThreadSafeQueue>
+#include <Mib/Core/OnScopeExitCatch>
 #include <Mib/Stream/Streams/Vector>
 
 #ifdef DPlatformFamily_Windows
@@ -28,6 +29,7 @@
 #	include <poll.h>
 #	include <signal.h>
 #	include <sys/syscall.h>
+#	include <grp.h>
 #	include <unistd.h>
 #endif
 
@@ -3076,6 +3078,8 @@ namespace
 						Flags.f_Insert(uint8(_Params.m_bLaunchInUserSession));
 					if (_Version >= 0x109)
 						Flags.f_Insert(uint8(_Params.m_bConsoleWithoutWindow));
+					if (_Version >= 0x10a)
+						Flags.f_Insert(uint8(_Params.m_bIncludeUserGroups));
 
 					for (uint8 Flag : Flags)
 						_Stream << Flag;
@@ -3103,6 +3107,7 @@ namespace
 			Sent.m_bForceFork = true;
 			Sent.m_bLaunchInUserSession = false;
 			Sent.m_bConsoleWithoutWindow = true;
+			Sent.m_bIncludeUserGroups = true;
 			Sent.m_RunAsUser = "SentUser";
 			Sent.m_RunAsUserPassword = "SentPassword";
 			Sent.m_RunAsGroup = "SentGroup";
@@ -3136,6 +3141,7 @@ namespace
 				Received.m_bForceFork = !fExpected(0x107, bool(Sent.m_bForceFork), bool(Defaults.m_bForceFork));
 				Received.m_bLaunchInUserSession = !fExpected(0x108, bool(Sent.m_bLaunchInUserSession), bool(Defaults.m_bLaunchInUserSession));
 				Received.m_bConsoleWithoutWindow = !fExpected(0x109, bool(Sent.m_bConsoleWithoutWindow), bool(Defaults.m_bConsoleWithoutWindow));
+				Received.m_bIncludeUserGroups = !fExpected(0x10a, bool(Sent.m_bIncludeUserGroups), bool(Defaults.m_bIncludeUserGroups));
 				Received.m_RunAsUser = "ReceivedUser";
 				Received.m_RunAsUserPassword = "ReceivedPassword";
 				Received.m_RunAsGroup = "ReceivedGroup";
@@ -3151,6 +3157,7 @@ namespace
 				DMibExpect(bool(Received.m_bForceFork), ==, fExpected(0x107, bool(Sent.m_bForceFork), bool(Defaults.m_bForceFork)));
 				DMibExpect(bool(Received.m_bLaunchInUserSession), ==, fExpected(0x108, bool(Sent.m_bLaunchInUserSession), bool(Defaults.m_bLaunchInUserSession)));
 				DMibExpect(bool(Received.m_bConsoleWithoutWindow), ==, fExpected(0x109, bool(Sent.m_bConsoleWithoutWindow), bool(Defaults.m_bConsoleWithoutWindow)));
+				DMibExpect(bool(Received.m_bIncludeUserGroups), ==, fExpected(0x10a, bool(Sent.m_bIncludeUserGroups), bool(Defaults.m_bIncludeUserGroups)));
 				DMibExpect(Received.m_RunAsUser, ==, fExpected(0x103, Sent.m_RunAsUser, Defaults.m_RunAsUser));
 				DMibExpectTrue(Received.m_RunAsUserPassword == fExpected(0x106, Sent.m_RunAsUserPassword, Defaults.m_RunAsUserPassword));
 				DMibExpect(Received.m_RunAsGroup, ==, fExpected(0x103, Sent.m_RunAsGroup, Defaults.m_RunAsGroup));
@@ -3158,16 +3165,51 @@ namespace
 		};
 	}
 
+#ifdef DPlatformFamily_Linux
+	TCSet<gid_t> fg_GetSupplementaryGroups()
+	{
+		TCVector<gid_t> Groups;
+		Groups.f_SetLen(fg_Max(getgroups(0, nullptr), 0));
+		Groups.f_SetLen(fg_Max(getgroups(Groups.f_GetLen(), Groups.f_GetArray()), 0));
+
+		TCSet<gid_t> Return;
+		for (auto &Group : Groups)
+			Return[Group];
+
+		return Return;
+	}
+#endif
+
 	void CProcessLaunchFeatures_Tests::f_TestRunAs()
 	{
 		DMibTestSuite(CTestCategory("Run As") << CTestGroup("SuperUser"))
 		{
 			if (fg_TestReportFlags() & ETestReportFlag_ProcessRecursive)
 			{
-				DMibConOut("User: {} Group: {}\n", NSys::fg_UserManagement_GetProcessRealUserName(), NSys::fg_UserManagement_GetProcessRealGroupName());
+				DMibConOut("User: {} Group: {}", NSys::fg_UserManagement_GetProcessRealUserName(), NSys::fg_UserManagement_GetProcessRealGroupName());
+#ifdef DPlatformFamily_Linux
+				DMibConOut(" Supplementary: {vs}", fg_GetSupplementaryGroups());
+#endif
+				DMibConOut("\n");
 				return;
 			}
 			CStr RunAsPath = fg_TestGetCurrentPath();
+
+#ifdef DPlatformFamily_Linux
+			// The groups of a root shell that must not reach the launched process
+			TCSet<gid_t> OldGroups = fg_GetSupplementaryGroups();
+			gid_t InheritedGroup = 0;
+			DMibAssert(setgroups(1, &InheritedGroup), ==, 0);
+			auto RestoreGroups = g_OnScopeExit / [&]
+				{
+					TCVector<gid_t> Groups;
+					for (auto &Group : OldGroups)
+						Groups.f_Insert(Group);
+
+					setgroups(Groups.f_GetLen(), Groups.f_GetArray());
+				}
+			;
+#endif
 			for (umint iVariant = 0; iVariant < 4; ++iVariant)
 			{
 				bool bForceFork = (iVariant & 1) != 0;
@@ -3248,6 +3290,46 @@ namespace
 					RecursiveLaunchParams.f_Insert(fs_GetTestGroups());
 
 					CStr ExpectedOutput = "User: {} Group: {}"_f << TestUser << TestGroup;
+
+#ifdef DPlatformFamily_Linux
+					CStr TestExtraGroup = TestGroup + "E";
+					auto fDeleteExtraGroup = [&]
+						{
+							if (NMib::NSys::fg_UserManagement_GroupExists(TestExtraGroup, Tmp))
+								NMib::NSys::fg_UserManagement_DeleteGroup(TestExtraGroup);
+						}
+					;
+					fDeleteExtraGroup();
+					auto DeleteExtraGroup = g_OnScopeExitCatch / fDeleteExtraGroup;
+
+					CStr CreatedExtraGID;
+					NMib::NSys::fg_UserManagement_CreateGroup(TestExtraGroup, CreatedExtraGID);
+					NMib::NSys::fg_UserManagement_AddUserToGroup(TestExtraGroup, TestUser);
+					// Adding the user to a group also lists it as a member of its primary group
+					NMib::NSys::fg_UserManagement_RemoveUserFromGroup(TestGroup, TestUser);
+
+					gid_t GID = CreatedGID.f_ToInt(gid_t(0));
+					gid_t ExtraGID = CreatedExtraGID.f_ToInt(gid_t(0));
+
+					CStr ExpectedOutputWithGroups = "{} Supplementary: {vs}"_f << ExpectedOutput << TCSet<gid_t>{GID, ExtraGID};
+					// The primary group of the user is not granted when another group was asked for
+					CStr ExpectedOutputWithOtherGroup = "User: {} Group: {} Supplementary: {vs}"_f << TestUser << TestExtraGroup << TCSet<gid_t>{ExtraGID};
+					ExpectedOutput += " Supplementary: {vs}"_f << TCSet<gid_t>{};
+
+					for (CStr const &LaunchGroup : {TestGroup, TestExtraGroup, CStr()})
+					{
+						DMibTestPath("With User Groups And {}"_f << (LaunchGroup ? LaunchGroup : CStr("No Launch Group")));
+						CProcessLaunchParams LaunchParams;
+						LaunchParams.m_bForceFork = bForceFork;
+						LaunchParams.m_bLaunchInUserSession = bUserSession;
+						LaunchParams.m_RunAsUser = TestUser;
+						LaunchParams.m_bIncludeUserGroups = true;
+						LaunchParams.m_RunAsGroup = LaunchGroup;
+
+						CStr Output = CProcessLaunch::fs_LaunchTool(ExecutableToLaunch, RecursiveLaunchParams, LaunchParams).f_Trim();
+						DMibExpect(Output, ==, LaunchGroup == TestExtraGroup ? ExpectedOutputWithOtherGroup : ExpectedOutputWithGroups);
+					}
+#endif
 
 					{
 						DMibTestPath("Without Launch As");
