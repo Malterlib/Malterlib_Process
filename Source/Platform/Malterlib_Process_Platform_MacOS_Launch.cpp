@@ -35,11 +35,11 @@ auto NMib::NProcess::NPlatform::fg_MacOS_LaunchExecutableWithRoot
 
 	if (_Params.m_bStdOutPID)
 	{
-		ParametersList.f_Insert((ch8 *)"--OutputPID");
+		ParametersList.f_Insert(Parameters.f_Insert("--OutputPID").f_GetStrUniqueWritable());
 		if (_Params.m_bSeparateStdErr)
-			ParametersList.f_Insert((ch8 *)"--NoStdErr");
+			ParametersList.f_Insert(Parameters.f_Insert("--NoStdErr").f_GetStrUniqueWritable());
 		else
-			ParametersList.f_Insert((ch8 *)"--OutputStdErrToStdOut");
+			ParametersList.f_Insert(Parameters.f_Insert("--OutputStdErrToStdOut").f_GetStrUniqueWritable());
 	}
 
 	ParametersList.f_Insert((ch8 *)nullptr);
