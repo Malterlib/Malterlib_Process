@@ -354,7 +354,7 @@ namespace NMib::NProcess
 				return NMib::NLog::CSysLogCatScope{NMib::fg_GetSys()->f_GetLogger(), _LogName};
 			}
 
-			NMib::NLog::CSysLogCatScope f_LogScope() const
+			DMibReturnsPart() NMib::NLog::CSysLogCatScope f_LogScope() const
 			{
 				return NMib::NLog::CSysLogCatScope{NMib::fg_GetSys()->f_GetLogger(), m_LogName};
 			}

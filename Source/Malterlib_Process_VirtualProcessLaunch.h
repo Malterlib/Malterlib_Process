@@ -68,7 +68,7 @@ namespace NMib::NProcess
 		{
 			CLaunchInfo(CProcessLaunchParams const &_Params, FVirtualProcessLaunchFactory const &_fFactory);
 
-			CVirtualProcessLaunch *f_GetProcessLaunch() const;
+			DMibReturnsPart() CVirtualProcessLaunch *f_GetProcessLaunch() const;
 
 		private:
 			friend struct CProcessLaunchHandler;
