@@ -284,8 +284,8 @@ namespace NMib::NProcess
 			(
 				NStr::CStr const &_Executable
 				, NStr::CStr const &_Params
-				, NFunction::TCFunction<void (NStr::CStr const &_Output)> const &_fOnStdOut
-				, NFunction::TCFunction<void (NStr::CStr const &_Output)> const &_fOnStrErr
+				, DMibRunsGivenFunctionToCompletion NFunction::TCFunction<void (NStr::CStr const &_Output)> const &_fOnStdOut
+				, DMibRunsGivenFunctionToCompletion NFunction::TCFunction<void (NStr::CStr const &_Output)> const &_fOnStrErr
 				, uint32 &_ExitCode
 				, CProcessLaunchParams const &_LaunchParams = CProcessLaunchParams()
 			)
@@ -295,8 +295,8 @@ namespace NMib::NProcess
 			(
 				NStr::CStr const &_Executable
 				, NContainer::TCVector<NStr::CStr> const &_Params
-				, NFunction::TCFunction<void (NStr::CStr const &_Output)> const &_fOnStdOut
-				, NFunction::TCFunction<void (NStr::CStr const &_Output)> const &_fOnStrErr
+				, DMibRunsGivenFunctionToCompletion NFunction::TCFunction<void (NStr::CStr const &_Output)> const &_fOnStdOut
+				, DMibRunsGivenFunctionToCompletion NFunction::TCFunction<void (NStr::CStr const &_Output)> const &_fOnStrErr
 				, uint32 &_ExitCode
 				, CProcessLaunchParams const &_LaunchParams = CProcessLaunchParams()
 			)
