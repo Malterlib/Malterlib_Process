@@ -61,9 +61,9 @@ namespace NMib::NProcess::NPlatform
 		virtual NStr::CStr f_GetThreadName() override;
 		virtual aint f_Main() override;
 
+		CProcessStatistics f_MemoryStatistics() const;
 		CProcessStatistics f_OverallMemoryStatistics() const;
 		CProcessStatistics f_OverallExecutionStatistics() const;
-		bool f_OverallStatsAvailable() const;
 
 		NStorage::CIntrusiveRefCount m_RefCount;
 
@@ -104,7 +104,6 @@ namespace NMib::NProcess::NPlatform
 		bool mp_bNeedWait;
 		bool mp_bClosed;
 		bool mp_bStarted;
-		NAtomic::TCAtomic<uint32> mp_bOverallStatsAvailable;
 		NAtomic::TCAtomic<uint32> mp_bReaped; // Once the process is reaped its ID can be given to another process
 
 		CSharedLimiter mp_pCPULimiter;

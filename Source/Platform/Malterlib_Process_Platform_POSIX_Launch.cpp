@@ -11,6 +11,7 @@
 #include <Mib/Core/PlatformSpecific/PosixFork>
 #ifdef DPlatformFamily_Linux
 #	include <Mib/Core/PlatformSpecific/LinuxOptional>
+#	include <Mib/Core/PlatformSpecific/LinuxProcFS>
 #endif
 #ifdef DPlatformFamily_macOS
 #	include <Mib/Core/PlatformSpecific/MacOSQualityOfService>
@@ -26,6 +27,7 @@ extern "C"
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/types.h>
 #ifdef DPlatformFamily_Linux
 #	include <linux/sysctl.h>
@@ -320,6 +322,47 @@ namespace NMib::NProcess::NPlatform
 			DMibLock(SubSystem.m_LaunchesLock);
 			SubSystem.m_Launches.f_Remove(this);
 		}
+	}
+
+#ifdef DPlatformFamily_Linux
+	// Returns false for a forked child that has not executed its target yet, and when the process can't be read
+	bool fg_ProcessHasExecuted(pid_t _ProcessID)
+	{
+		constexpr uint64 c_ForkedNotExecuted = 0x40; // PF_FORKNOEXEC in the kernel, which ps shows as the flag 1
+
+		NContainer::TCVector<ch8> FileData;
+		if (!NMib::NPlatform::fg_ReadProcFS(NStr::CFStr256::CFormat("/proc/{}/stat") << _ProcessID, FileData))
+			return false;
+
+		// The name of the executable is in parentheses and can contain both spaces and parentheses. The flags are the 7th
+		// field after it.
+		ch8 const *pField = strrchr(FileData.f_GetArray(), ')');
+		for (umint iField = 0; pField && iField < 7; ++iField)
+			pField = strchr(pField + 1, ' ');
+
+		return pField && !(strtoull(pField + 1, nullptr, 10) & c_ForkedNotExecuted);
+	}
+#endif
+
+	CProcessStatistics CPOSIXLaunchContext::f_MemoryStatistics() const
+	{
+		// The launch is the only waiter for its child, which it also signals by PID. The PID stays that of the child until
+		// wait4 reaps it under this lock.
+		DMibLock(mp_OverallStatsLock);
+		pid_t ProcessID = mp_ProcessID.f_Load();
+		if (ProcessID <= 0 || mp_bReaped.f_Load())
+			return {};
+
+#ifdef DPlatformFamily_Linux
+		// Until it executes the target, a forked child has the memory of this process
+		if (!fg_ProcessHasExecuted(ProcessID))
+			return {};
+#endif
+
+		CProcessStatistics Stats;
+		fg_Process_GetMemoryCurrentStatistics((void *)umint(ProcessID), Stats);
+
+		return Stats;
 	}
 
 	CProcessStatistics CPOSIXLaunchContext::f_OverallMemoryStatistics() const
@@ -1668,19 +1711,32 @@ namespace NMib::NProcess::NPlatform
 
 				rusage RUsage;
 				int Status = 0;
-				int WaitResult = wait4(mp_ProcessID.f_Load(), &Status, WNOHANG, &RUsage);
+				int WaitResult;
+				int WaitError = 0;
+				{
+					DMibLock(mp_OverallStatsLock);
+					WaitResult = wait4(mp_ProcessID.f_Load(), &Status, WNOHANG, &RUsage);
+					if (WaitResult == -1)
+						WaitError = errno;
+					bool bReaped = WaitResult > 0 && (WIFEXITED(Status) || WIFSIGNALED(Status));
+#ifndef DPlatformFamily_macOS
+					// Something else reaped the child. On macOS the process can instead be a live application that
+					// Launch Services found running, which never was a child.
+					bReaped = bReaped || WaitError == ECHILD;
+#endif
+					if (bReaped)
+						mp_bReaped.f_Store(1);
+				}
 
 				if (WaitResult == -1)
 				{
-					int ErrNo = errno;
 					bExited = true;
-					fp_OnOutput(EProcessLaunchOutputType_GeneralError, NMib::NPlatform::fg_FormatErrno("waitpid (launch process)", ErrNo) + "\n");
+					fp_OnOutput(EProcessLaunchOutputType_GeneralError, NMib::NPlatform::fg_FormatErrno("waitpid (launch process)", WaitError) + "\n");
 					break;
 				}
 
 				if (WaitResult != 0)
 				{
-					mp_bReaped.f_Store(1);
 					fp_UpdateOverallStats
 						(
 							RUsage
@@ -2050,11 +2106,6 @@ namespace NMib::NProcess::NPlatform
 		write(mp_WakeupPipeWrite, &Temp, sizeof(Temp));
 	}
 
-	bool CPOSIXLaunchContext::f_OverallStatsAvailable() const
-	{
-		return mp_bOverallStatsAvailable.f_Load();
-	}
-
 	void CPOSIXLaunchContext::fp_UpdateOverallStats
 		(
 			rusage const &_RUsage
@@ -2063,16 +2114,12 @@ namespace NMib::NProcess::NPlatform
 #endif
 		)
 	{
-		{
-			DMibLock(mp_OverallStatsLock);
-			mp_Overall_RUsage = _RUsage;
+		DMibLock(mp_OverallStatsLock);
+		mp_Overall_RUsage = _RUsage;
 #ifdef DPlatformFamily_macOS
-			if (_pTaskInfo)
-				mp_Overall_TaskInfo = *_pTaskInfo;
+		if (_pTaskInfo)
+			mp_Overall_TaskInfo = *_pTaskInfo;
 #endif
-		}
-
-		mp_bOverallStatsAvailable.f_Store(1);
 	}
 }
 
@@ -2204,31 +2251,11 @@ NMib::NProcess::CProcessStatistics NMib::NProcess::NPlatform::fg_ProcessLaunch_G
 
 NMib::NProcess::CProcessStatistics NMib::NProcess::NPlatform::fg_ProcessLaunch_GetMemoryStatistics(void *_pLaunch)
 {
-	NMib::NProcess::CProcessStatistics Stats;
+	if (!_pLaunch)
+		return {}; // The launch was closed
 
-#ifdef DPlatformFamily_macOS
-	NMib::NProcess::NPlatform::CPOSIXLaunchContext *pLaunch = NMib::fg_AutoStaticCast(_pLaunch);
-	int nBytes;
-	proc_taskinfo TaskInfo = {0};
-	nBytes = proc_pidinfo(pLaunch->f_GetID(), PROC_PIDTASKINFO, 0, &TaskInfo, sizeof(TaskInfo));
-
-	if (nBytes <= 0)
-	{
-		int ErrNo = errno;
-		(void)ErrNo;
-		//DMibDTrace("proc_pidinfo {}\n", NMib::NPlatform::fg_FormatErrno("", ErrNo));
-	}
-	else if (nBytes < sizeof(TaskInfo))
-	{
-		int ErrNo = errno;
-		(void)ErrNo;
-		//DMibDTrace("proc_pidinfo {} < {} = {}\n", nBytes, (sizeof(TaskInfo)), NMib::NPlatform::fg_FormatErrno("", ErrNo));
-	}
-	else
-		NMib::NProcess::NPlatform::fg_ConvertMemoryStatistics(Stats, TaskInfo);
-#endif
-
-	return Stats;
+	NPlatform::CPOSIXLaunchContext *pLaunch = fg_AutoStaticCast(_pLaunch);
+	return pLaunch->f_MemoryStatistics();
 }
 
 NMib::NProcess::CProcessStatistics NMib::NProcess::NPlatform::fg_ProcessLaunch_GetOverallExecutionStatistics(void *_pLaunch)
@@ -2265,6 +2292,35 @@ void NMib::NProcess::NPlatform::fg_Process_GetMemoryCurrentStatistics(void *_pPr
 	}
 	else
 		fg_ConvertMemoryStatistics(_Stats, TaskInfo);
+#elif defined(DPlatformFamily_Linux)
+	NContainer::TCVector<ch8> FileData;
+	if (!NMib::NPlatform::fg_ReadProcFS(NStr::CFStr256::CFormat("/proc/{}/smaps_rollup") << (umint)_pProcess, FileData))
+		return;
+
+	NStr::CStr Data(FileData.f_GetArray(), FileData.f_GetLen() - 1);
+	int64 ResidentKiB = -1;
+	int64 LazyFreeKiB = -1;
+	for (auto const &Line : Data.f_SplitLine())
+	{
+		if (!Line.f_EndsWith(" kB"))
+			continue;
+
+		if (Line.f_StartsWith("Rss:"))
+			ResidentKiB = Line.f_RemovePrefix("Rss:").f_RemoveSuffix(" kB").f_Trim().f_ToIntExact(int64(-1));
+		else if (Line.f_StartsWith("LazyFree:"))
+			LazyFreeKiB = Line.f_RemovePrefix("LazyFree:").f_RemoveSuffix(" kB").f_Trim().f_ToIntExact(int64(-1));
+	}
+
+	if (ResidentKiB < 0)
+		return;
+
+	_Stats.m_Statistics("Resident size", CProcessStat(EProcessStatUnit_Bytes, fp64(ResidentKiB) * 1024, 1024 * 1024));
+	if (LazyFreeKiB < 0 || LazyFreeKiB > ResidentKiB)
+		return;
+
+	// Compute the difference in one snapshot. The two counters can peak at different times.
+	_Stats.m_Statistics("LazyFree", CProcessStat(EProcessStatUnit_Bytes, fp64(LazyFreeKiB) * 1024, 1024 * 1024));
+	_Stats.m_Statistics("RSS minus LazyFree", CProcessStat(EProcessStatUnit_Bytes, fp64(ResidentKiB - LazyFreeKiB) * 1024, 1024 * 1024));
 #endif
 }
 

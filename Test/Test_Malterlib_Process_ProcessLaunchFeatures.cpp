@@ -16,6 +16,7 @@
 #	include <Windows.h>
 #else
 #	include <sys/resource.h>
+#	include <unistd.h>
 #endif
 
 #ifdef DPlatformFamily_macOS
@@ -51,6 +52,11 @@ namespace
 
 #ifndef DPlatformFamily_Windows
 		void f_TestCloseTreeHoldingOutput(bool _bForceFork);
+		void f_TestMemoryStatistics();
+#endif
+
+#ifdef DPlatformFamily_Linux
+		void f_TestForkedMemoryStatistics();
 #endif
 
 #ifdef DPlatformFamily_Windows
@@ -356,6 +362,90 @@ namespace
 			}
 
 			DMibExpect(Stopwatch.f_GetTime(), <, 60.0);
+		};
+	}
+#endif
+
+#ifndef DPlatformFamily_Windows
+	void CProcessLaunchFeatures_Tests::f_TestMemoryStatistics()
+	{
+		DMibTestSuite("Memory Statistics")
+		{
+			CProcessLaunchParams LaunchParams = CProcessLaunchParams::fs_LaunchExecutable("/bin/sleep", {"120"}, CFile::fs_GetCurrentDirectory(), nullptr);
+			LaunchParams.m_bThreaded = true;
+
+			CProcessLaunch Launch(LaunchParams, EProcessLaunchCloseFlag_TerminateProcessTree | EProcessLaunchCloseFlag_BlockOnExit);
+
+#	ifdef DPlatformFamily_Linux
+			bool bCanSample = access("/proc/self/smaps_rollup", R_OK) == 0; // Added in Linux 4.14
+#	else
+			bool bCanSample = true;
+#	endif
+			CProcessStatistics Running;
+			CStopwatch Stopwatch(true);
+			while (bCanSample && Running.m_Statistics.f_IsEmpty() && Stopwatch.f_GetTime() < 30.0 * NTest::gc_TimeoutMultiplier)
+			{
+				Running = Launch.f_GetMemoryStatistics();
+				NSys::fg_Thread_Sleep(0.01f);
+			}
+
+			DMibExpect(Running.m_Statistics.f_IsEmpty(), ==, !bCanSample);
+#	ifdef DPlatformFamily_Linux
+			if (bCanSample)
+			{
+				auto *pResident = Running.m_Statistics.f_FindEqual("Resident size");
+				DMibAssertTrue(pResident != nullptr);
+				DMibExpect(pResident->m_Value, >, 0.0);
+			}
+#	endif
+
+			Launch.f_Close(EProcessLaunchCloseFlag_TerminateProcessTree | EProcessLaunchCloseFlag_BlockOnExit);
+
+			DMibExpectTrue(Launch.f_GetMemoryStatistics().m_Statistics.f_IsEmpty());
+		};
+	}
+#endif
+
+#ifdef DPlatformFamily_Linux
+	void CProcessLaunchFeatures_Tests::f_TestForkedMemoryStatistics()
+	{
+		DMibTestSuite("Memory Statistics Before Execute")
+		{
+			if (access("/proc/self/smaps_rollup", R_OK) != 0)
+				return; // Added in Linux 4.14
+
+			// A forked child shares the memory of this process until it executes the target
+			CByteVector Ballast;
+			Ballast.f_SetLen(256 * 1024 * 1024);
+			for (umint iByte = 0; iByte < Ballast.f_GetLen(); iByte += 4096)
+				Ballast[iByte] = 1;
+
+			// Sampling starts right after the fork, so without the check for the execute the first sample is of this process
+			for (umint iLaunch = 0; iLaunch < 20; ++iLaunch)
+			{
+				CProcessLaunchParams LaunchParams = CProcessLaunchParams::fs_LaunchExecutable("/bin/sleep", {"120"}, CFile::fs_GetCurrentDirectory(), nullptr);
+				LaunchParams.m_bThreaded = true;
+				LaunchParams.m_bForceFork = true;
+
+				CProcessLaunch Launch(LaunchParams, EProcessLaunchCloseFlag_TerminateProcessTree | EProcessLaunchCloseFlag_BlockOnExit);
+
+				fp64 ResidentSize = 0.0;
+				CStopwatch Stopwatch(true);
+				while (ResidentSize == 0.0 && Stopwatch.f_GetTime() < 30.0 * NTest::gc_TimeoutMultiplier)
+				{
+					auto Statistics = Launch.f_GetMemoryStatistics();
+					if (auto *pResident = Statistics.m_Statistics.f_FindEqual("Resident size"))
+						ResidentSize = pResident->m_Value;
+					else if (Stopwatch.f_GetTime() > 0.1)
+						NSys::fg_Thread_Sleep(0.01f); // The child has had time to execute the target
+				}
+
+				DMibTest(DMibExpr(ResidentSize) > DMibExpr(0.0))(ETestFlag_Aggregated);
+				DMibTest(DMibExpr(ResidentSize) < DMibExpr(128.0 * 1024 * 1024))(ETestFlag_Aggregated);
+
+				if (ResidentSize == 0.0)
+					break; // Every other launch would wait for the timeout too
+			}
 		};
 	}
 #endif
@@ -887,6 +977,7 @@ namespace
 #else
 			f_TestLimits(false);
 			f_TestCloseTreeHoldingOutput(false);
+			f_TestMemoryStatistics();
 #endif
 #ifdef DPlatformFamily_macOS
 			f_TestInheritedExceptionPorts();
@@ -901,6 +992,9 @@ namespace
 			f_TestPriority(false);
 			f_TestLimits(false);
 			f_TestCloseTreeHoldingOutput(true);
+#	ifdef DPlatformFamily_Linux
+			f_TestForkedMemoryStatistics();
+#	endif
 		};
 #endif
 #ifndef DPlatformFamily_Windows
