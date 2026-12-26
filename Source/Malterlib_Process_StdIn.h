@@ -66,7 +66,7 @@ namespace NMib::NProcess
 
 	struct CStdInReader
 	{
-		CStdInReader(CStdInReaderParams &&_Params);
+		CStdInReader(DMibKeepsArgument CStdInReaderParams &&_Params);
 		~CStdInReader();
 		CStdInReader(CStdInReader &&_Other);
 
