@@ -60,7 +60,7 @@ namespace NMib::NProcess
 		_Other.mp_pProcessLaunch = nullptr;
 	}
 
-	CProcessLaunch::CProcessLaunch(DMibKeepsArgument CProcessLaunchParams const &_Params, EProcessLaunchCloseFlag _DestructFlags)
+	CProcessLaunch::CProcessLaunch(DMibKeepsCopyOfArgument CProcessLaunchParams const &_Params, EProcessLaunchCloseFlag _DestructFlags)
 		: mp_pProcessLaunch(nullptr)
 		, mp_DestructFlags(_DestructFlags & ~EProcessLaunchCloseFlag_CloseInProgress)
 	{

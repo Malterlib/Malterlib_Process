@@ -31,7 +31,7 @@ namespace NMib::NProcess
 
 	struct CVirtualProcessLaunch_Default : public CVirtualProcessLaunch
 	{
-		CVirtualProcessLaunch_Default(DMibKeepsArgument CProcessLaunchParams const &_Params, EProcessLaunchCloseFlag _DestructFlags);
+		CVirtualProcessLaunch_Default(DMibKeepsCopyOfArgument CProcessLaunchParams const &_Params, EProcessLaunchCloseFlag _DestructFlags);
 		~CVirtualProcessLaunch_Default();
 		CVirtualProcessLaunch_Default(CVirtualProcessLaunch_Default &&_Other);
 

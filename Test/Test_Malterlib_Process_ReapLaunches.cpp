@@ -21,7 +21,7 @@ namespace
 
 	struct CTrackedLaunch : CVirtualProcessLaunch_Default
 	{
-		CTrackedLaunch(DMibKeepsArgument CProcessLaunchParams const &_Params, EProcessLaunchCloseFlag _Flags, CLaunchLifetime *_pLifetime);
+		CTrackedLaunch(DMibKeepsCopyOfArgument CProcessLaunchParams const &_Params, EProcessLaunchCloseFlag _Flags, CLaunchLifetime *_pLifetime);
 		~CTrackedLaunch() override;
 
 		void f_Close(EProcessLaunchCloseFlag _Flags) override;
@@ -29,7 +29,7 @@ namespace
 		CLaunchLifetime *m_pLifetime;
 	};
 
-	CTrackedLaunch::CTrackedLaunch(DMibKeepsArgument CProcessLaunchParams const &_Params, EProcessLaunchCloseFlag _Flags, CLaunchLifetime *_pLifetime)
+	CTrackedLaunch::CTrackedLaunch(DMibKeepsCopyOfArgument CProcessLaunchParams const &_Params, EProcessLaunchCloseFlag _Flags, CLaunchLifetime *_pLifetime)
 		: CVirtualProcessLaunch_Default(_Params, _Flags)
 		, m_pLifetime(_pLifetime)
 	{

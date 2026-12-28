@@ -35,7 +35,7 @@ namespace
 	{
 		struct CProxiedProcessLaunch
 		{
-			CProxiedProcessLaunch(DMibKeepsArgument NMib::NProcess::CProcessLaunchParams const &_Params, NMib::NProcess::EProcessLaunchCloseFlag _Flag, CProcessLaunch_Tests *_pThis);
+			CProxiedProcessLaunch(DMibKeepsCopyOfArgument NMib::NProcess::CProcessLaunchParams const &_Params, NMib::NProcess::EProcessLaunchCloseFlag _Flag, CProcessLaunch_Tests *_pThis);
 
 			void f_Start();
 			NMib::NProcess::EProcessLaunchCloseFlag f_GetCloseFlags() const;
@@ -154,7 +154,7 @@ namespace
 
 	CProcessLaunch_Tests::CProxiedProcessLaunch::CProxiedProcessLaunch
 		(
-			DMibKeepsArgument NMib::NProcess::CProcessLaunchParams const &_Params
+			DMibKeepsCopyOfArgument NMib::NProcess::CProcessLaunchParams const &_Params
 			, NMib::NProcess::EProcessLaunchCloseFlag _Flag
 			, CProcessLaunch_Tests *_pThis
 		)
