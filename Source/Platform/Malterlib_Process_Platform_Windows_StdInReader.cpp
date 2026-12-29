@@ -128,10 +128,12 @@ namespace NMib::NProcess::NPlatform
 				mp_Translator.m_bVirtualTerminalInput = true;
 		}
 
-		// Raw records bypass line editing and echo. Preserve processed input so Ctrl+C retains the caller's control-event policy.
+		// All readers share the console mode. A terminal reader needs Ctrl+C as input and mouse events that Quick Edit
+		// would otherwise consume. Ctrl+Break remains a control event.
+		// Set ENABLE_EXTENDED_FLAGS because clearing ENABLE_QUICK_EDIT_MODE alone can leave Quick Edit enabled.
 		DWORD NewConsoleMode = (m_OldConsoleMode & ~DWORD(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)) | DWORD(ENABLE_WINDOW_INPUT);
 		if (mp_Translator.m_bVirtualTerminalInput)
-			NewConsoleMode |= ENABLE_MOUSE_INPUT;
+			NewConsoleMode = (NewConsoleMode & ~DWORD(ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE)) | DWORD(ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS);
 
 		SetConsoleMode(mp_pStdInFile, NewConsoleMode);
 	}

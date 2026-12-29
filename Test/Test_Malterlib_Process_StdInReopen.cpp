@@ -339,7 +339,7 @@ namespace
 				DMibAssertTrue(GetConsoleMode(pInput, &SavedMode) != 0);
 			}
 
-			DWORD OriginalMode = (SavedMode | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT) & ~DWORD(ENABLE_MOUSE_INPUT);
+			DWORD OriginalMode = (SavedMode | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE | ENABLE_EXTENDED_FLAGS) & ~DWORD(ENABLE_MOUSE_INPUT);
 			DMibAssertTrue(SetConsoleMode(pInput, OriginalMode) != 0);
 #else
 			int SavedInput = dup(0);
@@ -403,7 +403,7 @@ namespace
 #ifdef DPlatformFamily_Windows
 			DWORD CurrentMode = 0;
 			DMibAssertTrue(GetConsoleMode(pInput, &CurrentMode) != 0);
-			DMibExpect(CurrentMode & (ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT), ==, 0);
+			DMibExpect(CurrentMode & (ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE), ==, 0);
 			DMibExpect(CurrentMode & ENABLE_MOUSE_INPUT, !=, 0);
 #else
 			DMibExpect(fcntl(0, F_GETFL) & O_NONBLOCK, !=, 0);
