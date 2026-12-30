@@ -277,6 +277,7 @@ namespace NMib::NProcess
 
 					bool bAborted = false;
 					bool bCompleted = false;
+					umint nCompletedConsumed = 0;
 
 					umint QueuedInsertPos = 0;
 					smint QueuedOldLen = -1;
@@ -450,10 +451,12 @@ namespace NMib::NProcess
 						}
 						else if (NewChar == '\r' || NewChar == '\n' || NewChar == '\x4') // Newline, return or end of transmission
 						{
+							// Looking ahead for CRLF can move the byte offset past the first character of the next answer.
+							nCompletedConsumed = iUTFChar.f_GetLastWholeCodePointPos();
 							++iUTFChar;
 							bCompleted = true;
 							if (NewChar == '\r' && iUTFChar && *iUTFChar == '\n')
-								++iUTFChar;
+								nCompletedConsumed = iUTFChar.f_GetLastWholeCodePointPos();
 							break;
 						}
 						else if (NewChar == '\x8' || NewChar == '\x7F') // Backspace (or del)
@@ -513,7 +516,7 @@ namespace NMib::NProcess
 
 					fFlushRedraw();
 
-					BufferEntry.m_Input = BufferEntry.m_Input.f_Extract(iUTFChar.f_GetLastWholeCodePointPos());
+					BufferEntry.m_Input = BufferEntry.m_Input.f_Extract(bCompleted ? nCompletedConsumed : iUTFChar.f_GetLastWholeCodePointPos());
 					if (BufferEntry.m_Input.f_IsEmpty())
 						m_BufferedStdIn.f_Remove(BufferEntry);
 

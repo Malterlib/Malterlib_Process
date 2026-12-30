@@ -100,10 +100,13 @@ namespace NMib::NProcess
 				if (!mp_Buffer.f_IsEmpty())
 				{
 					auto iUTFChar = mp_Buffer.f_GetUnicodeIterator();
+					umint nConsumed = 0;
 
 					while (iUTFChar && iUTFChar.f_IsWholeCodePoint())
 					{
 						auto NewChar = *iUTFChar;
+						// Advancing the iterator can move the byte offset past the first character of the next answer.
+						nConsumed = iUTFChar.f_GetLastWholeCodePointPos();
 						++iUTFChar;
 
 						if (NewChar == '\x1B' || NewChar == '\x3') // Escape or end of text (ctrl break)
@@ -115,7 +118,7 @@ namespace NMib::NProcess
 						{
 							bCompleted = true;
 							if (NewChar == '\r' && iUTFChar && *iUTFChar == '\n')
-								++iUTFChar;
+								nConsumed = iUTFChar.f_GetLastWholeCodePointPos();
 							break;
 						}
 						else if (NewChar == '\x8' || NewChar == '\x7F') // Backspace (or del)
@@ -139,7 +142,7 @@ namespace NMib::NProcess
 						}
 					}
 
-					mp_Buffer = mp_Buffer.f_Extract(iUTFChar.f_GetLastWholeCodePointPos());
+					mp_Buffer = mp_Buffer.f_Extract(bCompleted || bAborted ? nConsumed : iUTFChar.f_GetLastWholeCodePointPos());
 				}
 
 				if (!bCompleted && !bAborted && !mp_Errors.f_IsEmpty())
