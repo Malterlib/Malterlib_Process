@@ -2098,8 +2098,19 @@ namespace
 
 			if (fg_TestReportFlags() & ETestReportFlag_ProcessRecursive)
 			{
-				NMib::NThread::CEvent NeverSignaled;
-				NeverSignaled.f_WaitTimeout(c_ProcessTime);
+				NMib::NThread::CEvent StopEvent;
+#ifdef DPlatformFamily_Windows
+				// A stop that comes before this reaches the handler as well, so the process always ends by itself.
+				auto Handler = NMib::NProcess::NPlatform::fg_Process_WaitForTermination
+					(
+						[&]
+						{
+							StopEvent.f_SetSignaled();
+						}
+					)
+				;
+#endif
+				StopEvent.f_WaitTimeout(c_ProcessTime);
 				return;
 			}
 
@@ -2109,6 +2120,7 @@ namespace
 				NMib::NThread::CMutual m_Lock;
 				NMib::NThread::CEvent m_ExitedEvent;
 				bool m_bExited = false;
+				uint32 m_ExitCode = 0;
 				NMib::NStr::CStr m_LaunchError;
 				NMib::NStr::CStr m_StopErrors;
 			};
@@ -2139,6 +2151,7 @@ namespace
 							if (_State.f_GetTypeID() == NMib::NProcess::EProcessLaunchState_Exited)
 							{
 								pState->m_bExited = true;
+								pState->m_ExitCode = _State.f_Get<NMib::NProcess::EProcessLaunchState_Exited>();
 								pState->m_ExitedEvent.f_SetSignaled();
 							}
 							else if (_State.f_GetTypeID() == NMib::NProcess::EProcessLaunchState_LaunchFailed)
@@ -2162,6 +2175,7 @@ namespace
 						auto pLaunch = f_CreateLaunch<true>(Params, NMib::NProcess::EProcessLaunchCloseFlag_TerminateProcessTree);
 						if (bStop)
 						{
+							NMib::NSys::fg_Thread_Sleep(fp32(iLaunch) * 0.002f); // Also reach later parts of the startup.
 							pLaunch->m_pLaunch->f_StopProcess();
 
 							// Wait for the stop to take effect before closing. Otherwise the close could hide a lost stop request.
@@ -2186,6 +2200,15 @@ namespace
 						DMibExpect(pState->m_LaunchError, ==, "");
 						DMibExpect(pState->m_StopErrors, ==, "");
 						DMibExpectTrue(pState->m_bExited);
+#ifdef DPlatformFamily_Windows
+						// Windows refuses to start a process that gets a control event while Windows loads it. None of the process's own code runs then.
+						constexpr uint32 c_StatusDllInitFailed = 0xC0000142;
+						// Core ends a process that has not set its handler five seconds after its start. Its clock has a coarser resolution than the stopwatch.
+						constexpr uint32 c_StatusControlCExit = 0xC000013A;
+						bool bEndedWithoutHandler = pState->m_ExitCode == c_StatusControlCExit && CloseTime > 4.9;
+						if (bStop && pState->m_ExitCode != c_StatusDllInitFailed && !bEndedWithoutHandler)
+							DMibExpect(pState->m_ExitCode, ==, 0u);
+#endif
 					}
 
 					DMibExpect(CloseTime, <, c_ProcessTime / 2);

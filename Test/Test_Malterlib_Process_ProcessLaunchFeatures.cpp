@@ -2928,10 +2928,113 @@ namespace
 		{
 			if (fg_TestReportFlags() & ETestReportFlag_ProcessRecursive)
 			{
-				if (fg_GetSys()->f_GetEnvironmentVariable("MibTestConsoleRole") == "Wait")
+				CStr Role = fg_GetSys()->f_GetEnvironmentVariable("MibTestConsoleRole");
+				static NThread::CEvent s_StopArrived;
+				static NAtomic::TCAtomic<umint> s_nStopsArrived = 0;
+				auto fWaitForStopToArrive = [](umint _nStops)
+					{
+						SetConsoleCtrlHandler
+							(
+								[](DWORD _ControlType) -> BOOL
+								{
+									++s_nStopsArrived;
+									s_StopArrived.f_SetSignaled();
+									return FALSE; // Windows calls the handler of Core next.
+								}
+								, true
+							)
+						;
+						DMibConOut("Waiting\n");
+
+						CStopwatch Stopwatch(true);
+						while (Stopwatch.f_GetTime() < 60.0)
+						{
+							s_StopArrived.f_ResetSignaled();
+							if (s_nStopsArrived.f_Load() >= _nStops)
+								break;
+
+							s_StopArrived.f_WaitTimeout(60.0);
+						}
+					}
+				;
+
+				if (Role == "Wait" || Role == "WaitWithLateHandler" || Role == "WaitWithKeptRequest")
+				{
+					if (Role == "WaitWithKeptRequest")
+					{
+						// If the request were not kept, it would end this process at once.
+						NProcess::NPlatform::fg_Process_EndOnTerminationRequest();
+						NProcess::NPlatform::fg_Process_KeepTerminationRequest();
+					}
+
+					if (Role == "WaitWithLateHandler")
+						fWaitForStopToArrive(1);
+					else if (Role == "WaitWithKeptRequest")
+					{
+						fWaitForStopToArrive(2); // A parent process can repeat its request.
+						NSys::fg_Thread_Sleep(0.5f);
+					}
+
+					NThread::CEvent StopEvent;
+					auto Handler = NProcess::NPlatform::fg_Process_WaitForTermination
+						(
+							[&]
+							{
+								StopEvent.f_SetSignaled();
+							}
+						)
+					;
+					if (Role == "Wait")
+						DMibConOut("Waiting\n");
+
+					if (StopEvent.f_WaitTimeout(60.0))
+						fg_TestSetReturnValue(1);
+				}
+				else if (Role == "WaitWithoutHandler")
 				{
 					DMibConOut("Waiting\n");
 					NSys::fg_Thread_Sleep(60.0f);
+				}
+				else if (Role == "EndAfterRemovedHandler")
+				{
+					NProcess::NPlatform::fg_Process_KeepTerminationRequest();
+					NProcess::NPlatform::fg_Process_WaitForTermination
+						(
+							[]
+							{
+							}
+						)
+					;
+
+					// The request does not wait for another handler.
+					fWaitForStopToArrive(1);
+					NSys::fg_Thread_Sleep(20.0f);
+				}
+				else if (Role == "EndOnRepeatedCtrlC")
+				{
+					NProcess::NPlatform::fg_Process_KeepTerminationRequest();
+					fWaitForStopToArrive(1);
+
+					// A new process group starts with Ctrl+C disabled.
+					SetConsoleCtrlHandler(nullptr, false);
+					DMibConOut("Repeating\n");
+					if (GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0))
+						NSys::fg_Thread_Sleep(20.0f);
+				}
+				else if (Role == "EndOnRequest")
+				{
+					// After a removed handler, a request otherwise waits five seconds for the next one, and this process would end by itself before that.
+					NProcess::NPlatform::fg_Process_WaitForTermination
+						(
+							[]
+							{
+							}
+						)
+					;
+					NProcess::NPlatform::fg_Process_EndOnTerminationRequest();
+
+					fWaitForStopToArrive(1);
+					NSys::fg_Thread_Sleep(4.0f);
 				}
 				else
 					DMibConOut("{} {}\n", GetConsoleCP() != 0 ? "Console" : "NoConsole", GetConsoleWindow() ? "Window" : "NoWindow");
@@ -2981,9 +3084,11 @@ namespace
 				fCheckStop("Own Console", true);
 			}
 
+			// A child that sets its handler after the stop still gets it, and one that sets no handler ends as well.
+			for (auto pRole : {"Wait", "WaitWithLateHandler", "WaitWithKeptRequest", "WaitWithoutHandler", "EndAfterRemovedHandler", "EndOnRepeatedCtrlC", "EndOnRequest"})
 			{
 				// Stopping a child with its own console requires sending the control event from that console.
-				DMibTestPath("Stop");
+				DMibTestPath("Stop {}"_f << pRole);
 
 				NConcurrency::TCActor<CProcessLaunchActor> LaunchActor = fg_Construct();
 				auto DestroyLaunchActor = co_await NConcurrency::fg_AsyncDestroy(LaunchActor);
@@ -2991,12 +3096,15 @@ namespace
 				CProcessLaunchActor::CLaunch Launch(CProcessLaunchParams::fs_LaunchExecutable(CFile::fs_GetProgramPath(), RecursiveLaunchParams, CFile::fs_GetCurrentDirectory(), nullptr));
 				Launch.m_Params.m_bCreateNewProcessGroup = true;
 				Launch.m_Params.m_bConsoleWithoutWindow = true;
-				Launch.m_Params.m_Environment["MibTestConsoleRole"] = "Wait";
+				Launch.m_Params.m_Environment["MibTestConsoleRole"] = pRole;
 				Launch.m_DestructFlags |= EProcessLaunchCloseFlag_TerminateProcessTree;
 
+				NStorage::TCSharedPointer<NAtomic::TCAtomic<bool>> pRepeating = fg_Construct(false);
 				NConcurrency::TCPromiseFuturePair<void> WaitingPromise;
-				Launch.m_Params.m_fOnOutput = [WaitingPromise = fg_Move(WaitingPromise.m_Promise)](EProcessLaunchOutputType _OutputType, CStr const &_Output)
+				Launch.m_Params.m_fOnOutput = [pRepeating, WaitingPromise = fg_Move(WaitingPromise.m_Promise)](EProcessLaunchOutputType _OutputType, CStr const &_Output)
 					{
+						if (_OutputType == EProcessLaunchOutputType_StdOut && _Output.f_Find("Repeating") >= 0)
+							pRepeating->f_Store(true);
 						if (_OutputType == EProcessLaunchOutputType_StdOut && _Output.f_Find("Waiting") >= 0 && !WaitingPromise.f_IsSet())
 							WaitingPromise.f_SetResult();
 					}
@@ -3010,14 +3118,31 @@ namespace
 					}
 				;
 
+				CStopwatch LaunchStopwatch(true);
 				auto LaunchSubscription = co_await LaunchActor(&CProcessLaunchActor::f_Launch, fg_Move(Launch), NConcurrency::fg_CurrentActor());
 
 				co_await fg_Move(WaitingPromise.m_Future).f_Timeout(30.0, "Timed out waiting for the child to start waiting");
 
 				CStopwatch Stopwatch(true);
-				co_await LaunchActor(&CProcessLaunchActor::f_StopProcessGroup).f_Timeout(30.0, "Timed out stopping the child");
-				co_await fg_Move(ExitedPromise.m_Future).f_Timeout(30.0, "Timed out waiting for the child to exit");
+
+				// A stop returns once the child has exited. The launch sends the second one after the first has been delivered.
+				NConcurrency::TCFutureVector<uint32> Stops;
+				LaunchActor(&CProcessLaunchActor::f_StopProcessGroup) > Stops;
+				if (CStr(pRole) == "WaitWithKeptRequest")
+					LaunchActor(&CProcessLaunchActor::f_StopProcessGroup) > Stops;
+				co_await NConcurrency::fg_AllDone(Stops).f_Timeout(30.0, "Timed out stopping the child");
+
+				uint32 ExitCode = co_await fg_Move(ExitedPromise.m_Future).f_Timeout(30.0, "Timed out waiting for the child to exit");
 				DMibExpect(Stopwatch.f_GetTime(), <, 30.0);
+
+				constexpr uint32 c_StatusControlCExit = 0xC000013A;
+				CStr Role = pRole;
+				DMibExpect(pRepeating->f_Load(), ==, Role == "EndOnRepeatedCtrlC"); // The first stop must not end the child.
+				bool bSetsHandler = Role == "Wait" || Role == "WaitWithLateHandler" || Role == "WaitWithKeptRequest";
+
+				// A child that has run for five seconds without a handler ends at once, so on a slow machine the late handler can come too late.
+				if (Role != "WaitWithLateHandler" || ExitCode != c_StatusControlCExit || LaunchStopwatch.f_GetTime() < 5.0)
+					DMibExpect(ExitCode, ==, bSetsHandler ? 0u : c_StatusControlCExit);
 			}
 
 			co_return {};

@@ -678,26 +678,9 @@ constinit static NMib::NStorage::TCAggregate<NMib::NThread::CEvent> gs_Terminati
 
 namespace NMib::NPlatform
 {
-	void fg_ReportIsShuttingDown();
-}
-
-// Console processes receive session-end events through the control handler.
-static void fg_ReportConsoleSessionEnd(DWORD _CtrlType)
-{
-	if (_CtrlType == CTRL_SHUTDOWN_EVENT)
-	{
-		NMib::NPlatform::fg_ReportIsShuttingDown();
-		return;
-	}
-
-	// A logoff reaches the console processes of session 0 for any user's logoff without ending
-	// them, so only a process in an interactive session takes it as its own end
-	if (_CtrlType == CTRL_LOGOFF_EVENT)
-	{
-		DWORD SessionID = 0;
-		if (ProcessIdToSessionId(GetCurrentProcessId(), &SessionID) && SessionID != 0)
-			NMib::NPlatform::fg_ReportIsShuttingDown();
-	}
+	bool fg_SetConsoleStopHandler(void (*_fHandler)() noexcept);
+	void fg_KeepConsoleStopForHandler();
+	void fg_EndOnConsoleStop();
 }
 
 void NMib::NProcess::NPlatform::fg_Process_AbortWaitForTermination()
@@ -707,26 +690,35 @@ void NMib::NProcess::NPlatform::fg_Process_AbortWaitForTermination()
 
 void NMib::NProcess::NPlatform::fg_Process_WaitForTermination()
 {
-	PHANDLER_ROUTINE fHandler = [](DWORD _CtrlType) -> BOOL
-		{
-			fg_ReportConsoleSessionEnd(_CtrlType);
-
-			if (_CtrlType == CTRL_C_EVENT || _CtrlType == CTRL_BREAK_EVENT)
+	bool bSet = NMib::NPlatform::fg_SetConsoleStopHandler
+		(
+			[]() noexcept
 			{
 				gs_TerminationEvent->f_SetSignaled();
-				return true;
 			}
-			return false;
-		}
+		)
 	;
-
-	SetConsoleCtrlHandler(fHandler, true);
+	if (!bSet)
+		DMibError("You can only install one wait for termination handler");
 
 	gs_TerminationEvent->f_Wait();
 
-	SetConsoleCtrlHandler(fHandler, false);
+	NMib::NPlatform::fg_SetConsoleStopHandler(nullptr);
 
 	gs_TerminationEvent.f_Destruct();
+}
+
+// Call this before a program does work that can take a while, if it waits for termination afterwards. A request that comes before that then
+// waits for it. The user can still end the program with another Ctrl+C.
+void NMib::NProcess::NPlatform::fg_Process_KeepTerminationRequest()
+{
+	NMib::NPlatform::fg_KeepConsoleStopForHandler();
+}
+
+// Call this when a request can end the program at once until it waits for termination, if it ever does. A request that waits already ends it.
+void NMib::NProcess::NPlatform::fg_Process_EndOnTerminationRequest()
+{
+	NMib::NPlatform::fg_EndOnConsoleStop();
 }
 
 namespace
@@ -752,11 +744,9 @@ NMib::COnScopeExitShared NMib::NProcess::NPlatform::fg_Process_WaitForTerminatio
 		State.m_pOnTerminate = fg_Construct(fg_Move(_fOnTerminate));
 	}
 
-	static PHANDLER_ROUTINE s_fHandler = [](DWORD _CtrlType) -> BOOL
-		{
-			fg_ReportConsoleSessionEnd(_CtrlType);
-
-			if (_CtrlType == CTRL_C_EVENT || _CtrlType == CTRL_BREAK_EVENT)
+	bool bSet = NMib::NPlatform::fg_SetConsoleStopHandler
+		(
+			[]() noexcept
 			{
 				auto &State = *g_TerminationHandlerState;
 				NMib::NStorage::TCSharedPointer<NMib::NFunction::TCFunction<void ()>> pOnTerminate;
@@ -767,19 +757,19 @@ NMib::COnScopeExitShared NMib::NProcess::NPlatform::fg_Process_WaitForTerminatio
 
 				if (pOnTerminate)
 					(*pOnTerminate)();
-
-				return true;
 			}
-
-			return false;
-		}
+		)
 	;
-
-	SetConsoleCtrlHandler(s_fHandler, true);
+	if (!bSet)
+	{
+		DMibLock(State.m_Lock);
+		State.m_pOnTerminate.f_Clear();
+		DMibError("You can only install one wait for termination handler");
+	}
 
 	return g_OnScopeExitShared / []
 		{
-			SetConsoleCtrlHandler(s_fHandler, false);
+			NMib::NPlatform::fg_SetConsoleStopHandler(nullptr);
 
 			auto &State = *g_TerminationHandlerState;
 			DMibLock(State.m_Lock);

@@ -203,6 +203,15 @@ void NMib::NProcess::NPlatform::fg_Process_WaitForTermination()
 	}
 }
 
+// Until a process waits for termination, the default actions of the signals end it.
+void NMib::NProcess::NPlatform::fg_Process_KeepTerminationRequest()
+{
+}
+
+void NMib::NProcess::NPlatform::fg_Process_EndOnTerminationRequest()
+{
+}
+
 // Callbacks run outside native signal handlers on the signal subsystem's dispatch thread.
 // Both signal registrations retain the shared callback.
 NMib::COnScopeExitShared NMib::NProcess::NPlatform::fg_Process_WaitForTermination(NFunction::TCFunction<void ()> &&_fOnTerminate)

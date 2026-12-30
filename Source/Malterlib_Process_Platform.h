@@ -170,6 +170,8 @@ namespace NMib::NProcess
 		void fg_Process_AllowParentToDebug();
 
 		void fg_Process_WaitForTermination();
+		void fg_Process_KeepTerminationRequest();
+		void fg_Process_EndOnTerminationRequest();
 		void fg_Process_AbortWaitForTermination();
 
 		COnScopeExitShared fg_Process_WaitForTermination(NFunction::TCFunction<void ()> &&_fOnTerminate);
