@@ -818,40 +818,45 @@ namespace NMib::NProcess
 		co_return {};
 	}
 
+	// These are coroutines because anything else that returns a future runs on the thread of the caller, where the actor can be gone already.
 	NConcurrency::TCFuture<void> CProcessLaunchActor::f_SendStdInBinary(NContainer::CIOByteVector _Data) const
 	{
 		auto &Internal = *mp_pInternal;
-		return Internal.f_RunBlocking
+		co_await Internal.f_RunBlocking
 			(
-				[_Data](NStorage::TCSharedPointer<CProcessLaunch> const &_pProcessLaunch)
+				[Data = fg_Move(_Data)](NStorage::TCSharedPointer<CProcessLaunch> const &_pProcessLaunch)
 				{
-					NStr::CStr Error = _pProcessLaunch->fp_SendStdInBinary(_Data);
+					NStr::CStr Error = _pProcessLaunch->fp_SendStdInBinary(Data);
 					if (!Error.f_IsEmpty())
 						DMibError(Error);
 				}
 			)
 		;
+
+		co_return {};
 	}
 
 	NConcurrency::TCFuture<void> CProcessLaunchActor::f_SendStdIn(NMib::NStr::CStrIO _Data) const
 	{
 		auto &Internal = *mp_pInternal;
-		return Internal.f_RunBlocking
+		co_await Internal.f_RunBlocking
 			(
-				[_Data](NStorage::TCSharedPointer<CProcessLaunch> const &_pProcessLaunch)
+				[Data = fg_Move(_Data)](NStorage::TCSharedPointer<CProcessLaunch> const &_pProcessLaunch)
 				{
-					NStr::CStr Error = _pProcessLaunch->fp_SendStdIn(_Data);
+					NStr::CStr Error = _pProcessLaunch->fp_SendStdIn(Data);
 					if (!Error.f_IsEmpty())
 						DMibError(Error);
 				}
 			)
 		;
+
+		co_return {};
 	}
 
 	NConcurrency::TCFuture<void> CProcessLaunchActor::f_CloseStdIn() const
 	{
 		auto &Internal = *mp_pInternal;
-		return Internal.f_RunBlocking
+		co_await Internal.f_RunBlocking
 			(
 				[](NStorage::TCSharedPointer<CProcessLaunch> const &_pProcessLaunch)
 				{
@@ -859,6 +864,8 @@ namespace NMib::NProcess
 				}
 			)
 		;
+
+		co_return {};
 	}
 
 	NConcurrency::TCFuture<void> CProcessLaunchActor::f_Signal(int32 _Signal) const

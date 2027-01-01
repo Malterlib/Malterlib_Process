@@ -666,6 +666,24 @@ namespace
 
 	void CProcessLaunchFeatures_Tests::f_TestActorStopAfterExit()
 	{
+		DMibTestSuite("StdIn After Destroy") -> NConcurrency::TCFuture<void>
+		{
+			NConcurrency::TCActor<CProcessLaunchActor> LaunchActor = fg_Construct();
+			co_await fg_TempCopy(LaunchActor).f_Destroy();
+
+			// A process can exit while its parent still writes to it.
+			auto SendResult = co_await LaunchActor(&CProcessLaunchActor::f_SendStdIn, NStr::CStrIO("Text")).f_Wrap();
+			DMibExpectFalse(SendResult);
+
+			auto SendBinaryResult = co_await LaunchActor(&CProcessLaunchActor::f_SendStdInBinary, NContainer::CIOByteVector()).f_Wrap();
+			DMibExpectFalse(SendBinaryResult);
+
+			auto CloseResult = co_await LaunchActor(&CProcessLaunchActor::f_CloseStdIn).f_Wrap();
+			DMibExpectFalse(CloseResult);
+
+			co_return {};
+		};
+
 		DMibTestSuite("Actor Stop After Exit") -> NConcurrency::TCFuture<void>
 		{
 			NConcurrency::TCActor<CProcessLaunchActor> LaunchActor = fg_Construct();
