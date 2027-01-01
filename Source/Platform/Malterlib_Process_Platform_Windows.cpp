@@ -446,6 +446,42 @@ umint NMib::NProcess::NPlatform::fg_Process_GetCurrentUID()
 	return GetCurrentProcessId();
 }
 
+// Differs after every start of the system, except after a fast startup, which restores the kernel of the last one. The start times of processes
+// are times of day here, so that an ID with its start time names one process also then.
+NMib::NStr::CStr NMib::NProcess::NPlatform::fg_Process_GetBootIdentifier()
+{
+	struct CTimeOfDayInformation
+	{
+		LARGE_INTEGER m_BootTime;
+		LARGE_INTEGER m_CurrentTime;
+		LARGE_INTEGER m_TimeZoneBias;
+		ULONG m_TimeZoneID;
+		ULONG m_Reserved;
+		ULONGLONG m_BootTimeBias; // What changes of the clock have added to the boot time.
+		ULONGLONG m_SleepTimeBias;
+	};
+
+	constexpr auto c_TimeOfDayInformation = SYSTEM_INFORMATION_CLASS(3);
+
+	using FQuerySystemInformation = NTSTATUS (NTAPI *)(SYSTEM_INFORMATION_CLASS _Class, PVOID _pInformation, ULONG _nBytes, PULONG _pReturned);
+	auto fQuery = reinterpret_cast<FQuerySystemInformation>(reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation")));
+	if (!fQuery)
+		DMibError("Could not find NtQuerySystemInformation");
+
+	CTimeOfDayInformation Information{};
+	NTSTATUS Status = fQuery(c_TimeOfDayInformation, &Information, sizeof(Information), nullptr);
+	if (Status < 0)
+		DMibError(NStr::CStr::CFormat("Failed to query the boot time: {nfh}") << uint32(Status));
+
+	// The clock of a virtual machine can begin at the same time in every boot, so the number of the boot belongs to it. Windows shares it with all
+	// processes as BootId of KUSER_SHARED_DATA.
+	constexpr umint c_SharedUserData = 0x7FFE0000;
+	constexpr umint c_BootIDOffset = 0x2C4;
+	ULONG BootID = *reinterpret_cast<ULONG const volatile *>(c_SharedUserData + c_BootIDOffset);
+
+	return NStr::CStr::CFormat("{}-{}") << (uint64(Information.m_BootTime.QuadPart) - Information.m_BootTimeBias) << BootID;
+}
+
 bool NMib::NProcess::NPlatform::fg_Process_IsRunning(umint _ProcessID)
 {
 	HANDLE pProcess = OpenProcess(SYNCHRONIZE, false, DWORD(_ProcessID));

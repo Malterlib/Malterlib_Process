@@ -93,6 +93,7 @@ namespace NMib::NProcess
 		, EProcessInfoFlag_FullPath        = DMibBit(3)
 		, EProcessInfoFlag_Args            = DMibBit(4)
 		, EProcessInfoFlag_User            = DMibBit(5)
+		, EProcessInfoFlag_ProcessGroupID  = DMibBit(6)
 	};
 
 	struct CProcessInfo
@@ -107,6 +108,7 @@ namespace NMib::NProcess
 		NMib::NStr::CStr m_EffectiveUID;               // Returned for EProcessInfoFlag_User
 		NMib::NStr::CStr m_RealGID;                    // Returned for EProcessInfoFlag_User
 		NMib::NStr::CStr m_EffectiveGID;               // Returned for EProcessInfoFlag_User
+		umint m_ProcessGroupID = 0;                    // Returned for EProcessInfoFlag_ProcessGroupID. Always 0 on Windows, which has no POSIX process groups.
 	};
 
 	namespace NPlatform
@@ -120,6 +122,7 @@ namespace NMib::NProcess
 		void fg_Process_Terminate(umint _ProcessID);
 
 		umint fg_Process_GetCurrentUID();
+		NMib::NStr::CStr fg_Process_GetBootIdentifier();
 		umint fg_Process_GetCurrentGroupUID();
 		bool fg_Process_GetProcessIsParentProcess(umint _ProcessID);
 		bool fg_Process_IsRunning(umint _ProcessID);

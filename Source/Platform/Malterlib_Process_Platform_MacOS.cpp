@@ -228,6 +228,17 @@ NMib::NContainer::TCVector<NMib::NProcess::NPlatform::CPOSIXProcessInfo> NMib::N
 	return Ret;
 }
 
+// Differs after every start of the system. Process IDs and start times of another boot say nothing about the processes of this one.
+NMib::NStr::CStr NMib::NProcess::NPlatform::fg_Process_GetBootIdentifier()
+{
+	ch8 Identifier[64] = {};
+	size_t Size = sizeof(Identifier) - 1;
+	if (sysctlbyname("kern.bootsessionuuid", Identifier, &Size, nullptr, 0))
+		DMibError(NMib::NPlatform::fg_FormatErrno("sysctlbyname (kern.bootsessionuuid)", errno));
+
+	return Identifier;
+}
+
 NMib::NContainer::TCVector<NMib::NProcess::CProcessInfo> NMib::NProcess::NPlatform::fg_Process_Enum(EProcessInfoFlag _ToGet, NContainer::TCVector<CProcessInfo> *_pOldEnum)
 {
 	int SysCtlData[3] = {CTL_KERN, KERN_ARGMAX, 0};
@@ -257,6 +268,7 @@ NMib::NContainer::TCVector<NMib::NProcess::CProcessInfo> NMib::NProcess::NPlatfo
 			if ((*pOld)->m_StartTime == StartTime)
 			{
 				Ret.f_Insert(fg_Move(*pOld));
+				Ret.f_GetLast().m_ProcessGroupID = _ToGet & NProcess::EProcessInfoFlag_ProcessGroupID ? umint(Process.kp_eproc.e_pgid) : 0; // A process can change its group.
 				continue;
 			}
 		}
@@ -264,6 +276,8 @@ NMib::NContainer::TCVector<NMib::NProcess::CProcessInfo> NMib::NProcess::NPlatfo
 		New.m_ProcessID = Process.kp_proc.p_pid;
 		if (_ToGet & NProcess::EProcessInfoFlag_ParentProcessID)
 			New.m_ParentProcessID = Process.kp_eproc.e_ppid;
+		if (_ToGet & NProcess::EProcessInfoFlag_ProcessGroupID)
+			New.m_ProcessGroupID = Process.kp_eproc.e_pgid;
 		//if (_ToGet & NProcess::EProcessInfoFlag_StartTime) // Always set start time so old list can be compared against it
 		New.m_StartTime = StartTime;
 		if (_ToGet & NProcess::EProcessInfoFlag_FileName)

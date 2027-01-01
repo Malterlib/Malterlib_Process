@@ -4,6 +4,10 @@
 #include <Mib/Concurrency/ThreadSafeQueue>
 #include <Mib/Process/Platform>
 
+#ifndef DPlatformFamily_Windows
+#	include <unistd.h>
+#endif
+
 namespace
 {
 	struct CProcessInfo_Tests : public CTest
@@ -36,6 +40,33 @@ namespace
 					++nInstalled;
 			}
 			DMibExpect(nInstalled, ==, umint(3));
+		};
+
+		DMibTestSuite("ProcessGroupID")
+		{
+			umint ThisProcessID = NMib::NProcess::NPlatform::fg_Process_GetCurrentUID();
+
+			bool bFound = false;
+			for (auto const &Process : NMib::NProcess::NPlatform::fg_Process_Enum(NMib::NProcess::EProcessInfoFlag_ProcessGroupID))
+			{
+				if (Process.m_ProcessID != ThisProcessID)
+					continue;
+
+				bFound = true;
+#ifdef DPlatformFamily_Windows
+				DMibExpect(Process.m_ProcessGroupID, ==, umint(0));
+#else
+				DMibExpect(Process.m_ProcessGroupID, ==, umint(getpgrp()));
+#endif
+			}
+			DMibExpectTrue(bFound);
+		};
+
+		DMibTestSuite("BootIdentifier")
+		{
+			NMib::NStr::CStr Identifier = NMib::NProcess::NPlatform::fg_Process_GetBootIdentifier();
+			DMibExpect(Identifier, !=, "");
+			DMibExpect(NMib::NProcess::NPlatform::fg_Process_GetBootIdentifier(), ==, Identifier);
 		};
 
 		DMibTestSuite("VersionInfo")
